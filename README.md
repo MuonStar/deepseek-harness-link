@@ -54,7 +54,19 @@
 | **执行命令 / 跑工具** | 和在电脑前操作一样，实时看到输出 |
 | **读写、修改文件** | 等价于本机操作 |
 | **继续之前的会话** | 桌面上没聊完的，手机上接着来 |
+| **和本机装的插件交互** | 插件装进桌面端 profile 后，远控端连的是**同一个 DSH 实例**——你在这台电脑上装的插件、技能、工具、模型配置，手机上一样能看见、一样能调用 |
 | **实时流式输出** | 走 WebSocket 转发，不是轮询刷新 |
+
+上面这些就是实际效果——远控端（手机浏览器）看到的画面，和被控电脑桌面上的一致：
+
+![远控端预览：用手机浏览器操作被控电脑上的 DSH，左侧会话、右侧文件面板与两张 Python 生成的图片](docs/images/remote-preview.webp)
+
+> 截图：左边是会话，右边是文件面板，`草稿箱/` 里的 `draw_two.py` 是这次让 DSH 现场写的绘图脚本。
+
+> 关于「同一个 DSH 实例」：把插件装进桌面端 profile（做法见 [docs/SAME-INSTANCE.md](docs/SAME-INSTANCE.md)），
+> 远控端访问的就是你平时用的那个 DSH 进程，而不是另起一个 `dsh web`。
+> 所以本机装的插件与工具全部在位，写入也不会因为跨实例被 `writer-held` 拒绝。
+> 不装进桌面端、只跑独立 `dsh web` 实例也能用，但那时看到的是**那个实例**的配置，不是你桌面端的。
 
 > ⚠️ 「能看见本地文件」换一个说法就是：**文件内容会经过中继**。
 > 这正是「⚠️ 先读这个」里建议"别把它装在存有敏感数据的机器上"的原因——
@@ -128,6 +140,8 @@
 - **执行命令、跑脚本**
 - 修改 DSH 设置与凭据，写入开机自启 / 持久化配置
 - 读取**全部历史对话与附件**
+- **调用你装的所有插件与工具**——插件越多，远控端能触达的能力面越大；
+  凡是插件本身能做的事（发消息、调外部 API、操作别的程序），远控端都能做
 
 > 这不是漏洞，而是"远程控制"的定义。你接上的不是聊天窗口，
 > 是**一个没有二次确认的终端**。
@@ -201,6 +215,7 @@ dsh-link/
 ├── remote-web/             远控端 Web（Fork 自 deepseek-ai/chat-demo，MIT，见其 NOTICE.md）
 ├── docs/PROTOCOL.md        协议规范
 ├── docs/SAME-INSTANCE.md   桌面端同实例接入（已真机验证）
+├── docs/images/            文档用截图
 ├── test/                   测试套件（test/tunnel/ 为隧道闭环）
 ├── ops/                    部署脚本与加固脚本
 ├── _runone.py              统一测试跑器：python _runone.py all
@@ -656,6 +671,7 @@ python3 -c "import sys;sys.path.insert(0,'/opt/dsh-relay');from relay.accounts i
 | `ssh -R 0.0.0.0:18022:...` | 工作站 22 端口被挂公网 | 远端绑 `127.0.0.1`，并用 `harden-relay.sh` 删 ufw 的 18022 放行 |
 | `/ui` 只查主机名 | 知道名字就能进 | `policy.ui_require_session=true` + 票据换 Cookie，失败统一 404 |
 | `/ui` 用 502 区分状态 | 主机名枚举 oracle | 不存在/未授权一律同一个 404 和同一个响应体 |
+| 隧道周期性断连 | 用一会儿就断、过一会儿重连，期间 `/ui` 全 404 | 链路空闲时被 NAT/云安全组静默回收。加 WebSocket 心跳（25s ping、75s 无 pong 判死），重连退避上限降到 10s |
 
 ---
 
@@ -695,3 +711,6 @@ python3 -c "import sys;sys.path.insert(0,'/opt/dsh-relay');from relay.accounts i
 远控功能（`components/link/`、`services/link/`）为原创；
 仍有部分通用基础组件沿用上游未改动，因此该子目录必须保留上游 LICENSE。
 逐文件归属见 [`remote-web/NOTICE.md`](remote-web/NOTICE.md)。
+
+根目录 [`LICENSE`](LICENSE) 只包含 MIT 正文（不带附录），以便 GitHub 能正确识别为 MIT；
+第三方组件的归属说明统一放在本节与 [`remote-web/NOTICE.md`](remote-web/NOTICE.md)。

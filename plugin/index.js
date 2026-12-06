@@ -45,7 +45,19 @@ const LOGIN_PATH = '/__dsh-link/session'
 const DEFAULT_MAX_INFLIGHT = 32
 const DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024
 const DEFAULT_LOGIN_RATE_PER_MINUTE = 10
-const DEFAULT_TUNNEL_RECONNECT_MAX_MS = 30000
+const DEFAULT_TUNNEL_RECONNECT_MAX_MS = 10000
+
+/**
+ * 隧道心跳：每 25s 发一次 WebSocket ping，75s 收不到 pong 就主动断开重连。
+ *
+ * 为什么必须有：链路空闲时，中间的 NAT / 云安全组 / 家用路由器会静默回收
+ * 连接状态；两端都没有读超时，插件要等到下一次写失败才知道断了。
+ * 线上表现就是"过一会断联、过一会重连"，每次 30~100 秒，期间 /ui 全部 404。
+ * 中继收到 ping 会回 pong（relay/relay/tunnel.py 的 WSConn.recv，op == 9 分支），
+ * 所以只改插件就够，不需要动服务端。
+ */
+const DEFAULT_TUNNEL_HEARTBEAT_MS = 25000
+const DEFAULT_TUNNEL_HEARTBEAT_TIMEOUT_MS = 75000
 
 class MiniWebSocket {
   constructor(url, options = {}) {
@@ -59,7 +71,7 @@ class MiniWebSocket {
     this.open = false
     this.closed = false
     this.handshaking = false
-    this.handlers = { open: [], message: [], close: [], error: [] }
+    this.handlers = { open: [], message: [], close: [], error: [], pong: [] }
   }
 
   on(ev, fn) {
@@ -176,7 +188,7 @@ class MiniWebSocket {
       return
     }
     if (opcode === 0x9) { this.sendFrame(0xa, payload); return }
-    if (opcode === 0xa) return
+    if (opcode === 0xa) { this.emit('pong', payload); return }
     if (opcode === 0x0) {
       this.fragments.push(payload)
     } else {
@@ -284,7 +296,7 @@ class TunnelClient {
   constructor({
     url, username, secret, password, getPort, log,
     allowedOrigins, maxInflight, maxBodyBytes, loginRatePerMinute,
-    scryptConcurrency, reconnectMaxMs,
+    scryptConcurrency, reconnectMaxMs, heartbeatMs, heartbeatTimeoutMs,
   }) {
     this.url = url
     this.username = username
@@ -300,11 +312,16 @@ class TunnelClient {
     this.retry = 3000
     this.timer = null
     this.loginHits = []
+    this.hbTimer = null
+    this.sawPong = false
+    this.lastPongAt = 0
 
     this.maxInflight = intInRange(maxInflight, 1, 4096, DEFAULT_MAX_INFLIGHT)
     this.maxBodyBytes = intInRange(maxBodyBytes, 1024, 512 * 1024 * 1024, DEFAULT_MAX_BODY_BYTES)
     this.loginRatePerMinute = intInRange(loginRatePerMinute, 0, 100000, DEFAULT_LOGIN_RATE_PER_MINUTE)
     this.reconnectMaxMs = intInRange(reconnectMaxMs, 1000, 10 * 60 * 1000, DEFAULT_TUNNEL_RECONNECT_MAX_MS)
+    this.heartbeatMs = intInRange(heartbeatMs, 1000, 10 * 60 * 1000, DEFAULT_TUNNEL_HEARTBEAT_MS)
+    this.heartbeatTimeoutMs = intInRange(heartbeatTimeoutMs, 2000, 60 * 60 * 1000, DEFAULT_TUNNEL_HEARTBEAT_TIMEOUT_MS)
     this.cryptLimiter = createLimiter(intInRange(scryptConcurrency, 1, 64, DEFAULT_SCRYPT_CONCURRENCY))
 
     const relay = safeOrigin(this.url)
@@ -325,6 +342,7 @@ class TunnelClient {
   stop() {
     this.stopped = true
     if (this.timer) { clearTimeout(this.timer); this.timer = null }
+    this.stopHeartbeat()
     this.closeAll()
     try { this.ws?.close() } catch {}
   }
@@ -350,9 +368,16 @@ class TunnelClient {
     ws.on('open', () => {
       this.retry = 3000
       this.log('隧道已连接 ' + this.url)
+      this.startHeartbeat(ws)
+    })
+    // 中继收到 ping 会立刻回 pong（relay/relay/tunnel.py 的 WSConn.recv）。
+    ws.on('pong', () => {
+      this.sawPong = true
+      this.lastPongAt = Date.now()
     })
     ws.on('error', (e) => this.log('隧道错误: ' + (e.message || e)))
     ws.on('close', () => {
+      this.stopHeartbeat()
       this.closeAll()
       this.scheduleReconnect()
     })
@@ -374,6 +399,39 @@ class TunnelClient {
     }, delay)
     if (typeof this.timer.unref === 'function') this.timer.unref()
     this.retry = Math.min(Math.max(this.retry * 2, 3000), this.reconnectMaxMs)
+  }
+
+  /**
+   * 隧道心跳 + 判活。
+   *
+   * 每 heartbeatMs 发一个 WebSocket ping 保活，同时用 pong 判断对端是否还活着；
+   * 超过 heartbeatTimeoutMs 没收到 pong 就主动断开，让外层立刻重连，
+   * 而不是干等 TCP 超时（那可能要几分钟）。
+   *
+   * 只有在**已经收到过 pong** 之后才启用判活：万一对面是旧版中继、不回 pong，
+   * 心跳仍会照常发（保住 NAT 映射），但不会误判成断线把连接杀掉。
+   */
+  startHeartbeat(ws) {
+    this.stopHeartbeat()
+    this.sawPong = false
+    this.lastPongAt = Date.now()
+    this.hbTimer = setInterval(() => {
+      if (this.stopped || this.ws !== ws || ws.closed) return
+      ws.sendFrame(0x9, Buffer.from('dsh-link-hb'))
+      if (!this.sawPong) return
+      const idle = Date.now() - this.lastPongAt
+      if (idle <= this.heartbeatTimeoutMs) return
+      this.log('隧道心跳超时（' + Math.round(idle / 1000) + 's 未收到 pong），主动断开重连')
+      try { ws.close() } catch {}
+    }, this.heartbeatMs)
+    if (typeof this.hbTimer.unref === 'function') this.hbTimer.unref()
+  }
+
+  stopHeartbeat() {
+    if (this.hbTimer) {
+      clearInterval(this.hbTimer)
+      this.hbTimer = null
+    }
   }
 
   async port() {
@@ -1006,6 +1064,8 @@ const DEFAULT_CONFIG = {
   loginRatePerMinute: DEFAULT_LOGIN_RATE_PER_MINUTE, // 登录接口每分钟尝试上限，0 = 不限
   scryptConcurrency: DEFAULT_SCRYPT_CONCURRENCY,     // 并发 scrypt 上限（别把 libuv 线程池打满）
   tunnelReconnectMaxMs: DEFAULT_TUNNEL_RECONNECT_MAX_MS,
+  tunnelHeartbeatMs: DEFAULT_TUNNEL_HEARTBEAT_MS,               // 隧道 ping 间隔
+  tunnelHeartbeatTimeoutMs: DEFAULT_TUNNEL_HEARTBEAT_TIMEOUT_MS, // 多久没 pong 判定断线
 
   // ---- 口令来源 ----
   // ''/'auto'   = 自动判断（settings.json 优先，其次插件配置）
@@ -1156,6 +1216,8 @@ function apply(ctx, userConfig) {
         loginRatePerMinute: config.loginRatePerMinute,
         scryptConcurrency: config.scryptConcurrency,
         reconnectMaxMs: config.tunnelReconnectMaxMs,
+        heartbeatMs: config.tunnelHeartbeatMs,
+        heartbeatTimeoutMs: config.tunnelHeartbeatTimeoutMs,
       })
       tunnel.start()
       log('隧道启动：' + tunnel.url)

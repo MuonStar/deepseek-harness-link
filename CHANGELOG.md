@@ -1,5 +1,50 @@
 # 变更记录
 
+## v0.4.10-dev · 2026-12-07（修：隧道无心跳导致周期性断连）+ 插件 0.3.10
+
+### 现象
+远控用一会儿就「断联」，过一会儿又「重连」。断开窗口内所有 `/ui/*` 请求返回 404，
+包括 `session/prompt`——远控页表现为弹窗
+`transport failure for /api/session/prompt: HTTP 404` + `{gateway/internal}`，
+侧边栏、插件面板也成片 404。
+
+中继侧实测（24 小时）：`[tunnel] muon-laptop down` **25 次**、`up` 35 次，
+每次断开 30~100 秒。
+
+### 根因
+**整条隧道没有任何心跳。** 两端的 ping/pong 处理都是齐的：
+
+- 中继 `WSConn.recv()`：收到 ping（op 9）会立刻回 pong（op 10）；
+- 插件 `MiniWebSocket.onFrame()`：收到 ping 回 pong、收到 pong 忽略；
+
+但**两端都没有主动发 ping 的代码**。链路空闲时，中间的 NAT / 云安全组 /
+家用路由器会静默回收连接状态；两端都没有读超时，插件要等到下一次写失败
+（`read ECONNRESET`）才知道断了。断连窗口内中继查不到隧道，
+`/ui` 门禁按统一 404 处理——就是那屏 404。
+
+已排除的两个怀疑：
+
+- **不是 Caddy**：18091 的两条 `reverse_proxy` 都是
+  `read_timeout 0 / write_timeout 0 / flush_interval -1`，不会主动掐空闲连接。
+- **不是票据密钥轮换**：`ui_ticket_secret` 已由 root 预置（64 字符），
+  重启不会换密钥。日志里的 `bad_ticket` 是断连窗口的副产物，且被
+  `deny_log_throttle_seconds` 节流成每分钟一条。
+
+### 修复（只改插件，无需动服务端）
+1. 隧道连上后每 **25 秒**发一个 WebSocket ping 保活。
+2. 收到 pong 刷新判活时间；**75 秒**没有 pong 就主动断开，让外层立刻重连，
+   不再干等 TCP 超时（那可能要好几分钟）。
+3. 判活**只在收到过 pong 之后**才启用：万一对面是旧版中继、不回 pong，
+   ping 照常发（保住 NAT 映射），但不会误判断线把连接杀掉。
+4. 重连退避上限 **30s → 10s**，缩短"断联→重连"的体感。
+5. 两个间隔都可配置：`tunnelHeartbeatMs` / `tunnelHeartbeatTimeoutMs`。
+
+### 新增测试
+`plugin/test-heartbeat.mjs`（6 项）：ping 周期、超时断开、旧中继不误杀、
+stop 后不再发、两个默认值。
+
+---
+
 ## v0.4.9-dev · 2026-12-07（修：被控端拿不到 DSH token）+ 插件 0.3.9
 
 ### 现象
