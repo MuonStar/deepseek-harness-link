@@ -219,7 +219,7 @@ dsh-link/
 ├── docs/SAME-INSTANCE.md   桌面端同实例接入（已真机验证）
 ├── docs/images/            文档用截图
 ├── test/                   测试套件（test/tunnel/ 为隧道闭环）
-├── ops/                    部署脚本与加固脚本
+├── ops/                    部署脚本、加固脚本与提交前泄露检查
 ├── _runone.py              统一测试跑器：python _runone.py all
 ├── LICENSE                 MIT（remote-web/ 另有上游许可，见「许可证」节）
 └── CHANGELOG.md            变更记录
@@ -346,6 +346,20 @@ cd test/tunnel && node run.mjs
 
 测试全部使用临时目录与随机端口，**不依赖线上服务器**；`_runone.py` 用子进程
 隔离每个套件，避免服务端口与类属性状态互相污染。
+
+### 提交前自检
+
+```powershell
+pwsh -NoProfile -File ops/pre-commit-check.ps1 -All   # 体检全部已跟踪文件
+pwsh -NoProfile -File ops/install-git-hooks.ps1       # 装成 pre-commit 钩子
+```
+
+会拦下：真实域名、非私有 IP、API 密钥特征、本机用户路径、凭据文件与临时脚本。
+
+起这个脚本是因为仓库曾经误提交过一个带真实域名的临时探测脚本——`--force` 改写历史能让
+分支变干净，但**已经推送出去的对象不代表消失了**。事后补检查比事后补救便宜。
+
+误报处理：在该行加注释 `leak-check-allow` 后重新 `git add`。
 
 ---
 

@@ -18,6 +18,13 @@ remote-web/.npm-cache/
 *.tgz
 *.tar.gz
 
+# 临时探测脚本 / 备份 / 补丁残渣：一律不进库
+# （配合 ops/pre-commit-check.ps1；真实域名、IP、凭据由它逐行扫）
+_probe*
+*.bak-*
+*.orig
+*.rej
+
 # 配置含凭据
 plugin/cordis.patch.yml
 relay/config.local.json
