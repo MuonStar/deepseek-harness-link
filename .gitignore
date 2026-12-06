@@ -1,0 +1,48 @@
+# dsh-link 项目
+
+# Node
+node_modules/
+.pnpm-store/
+
+# Python
+__pycache__/
+*.pyc
+
+# 构建产物
+remote-web/dist/
+remote-web/.tmp/
+remote-web/.npm-cache/
+
+# npm 打包产物：npm pack 会把本机 cordis.patch.yml 之类的文件打进去，
+# 生成的 tarball 绝不能提交（.gitignore 挡不住 package 内部，只能挡文件本身）
+*.tgz
+*.tar.gz
+
+# 配置含凭据
+plugin/cordis.patch.yml
+relay/config.local.json
+
+# 临时
+*.log
+*.tmp
+
+# 注意：仓库根 .gitignore 有一条 "_*"，会把下面这些测试基础设施一起忽略掉。
+# 这两个文件是**必须入库**的测试代码（不是临时产物），所以在这里显式反忽略。
+!_runone.py
+!test/_tmp.py
+
+# 测试临时库/临时目录
+# _tmptest/  ：test/_tmp.py 在系统 TEMP 不可写时的回退目录（见该文件说明）
+# _ltrun/    ：旧跑器 _runone.py 的临时目录
+# _lt/       ：手工调试时建的临时库
+# test/tunnel/_run/ ：隧道 e2e 测试建的临时库与子进程输出
+_tmptest/
+_ltrun/
+_lt/
+test/tunnel/_run/
+
+# 遗留：曾用 tempfile.mkdtemp() 直接建目录做探测，产出的目录被 ACL 锁死
+# 连管理员 icacls /reset 都删不掉（见 test/_tmp.py 的说明）。留在这里忽略掉，
+# 有权限的环境里可以手工删。
+_ws_probe/
+_ws_tmp_probe/

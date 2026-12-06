@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <!--
+      内容安全策略（第二道防线，第一道是 Caddy 下发的响应头）。
+
+      远控端只有三屏：账号登录 → 选设备 → iframe 嵌入被控端 DSH。
+      页面自己不做 Markdown 渲染、不跑 KaTeX/Mermaid、不录音、不调模型，
+      所以策略可以收得比原来更紧：
+
+      · script-src 'self'：只允许同源外链脚本，禁止任何内联脚本与 eval。
+      · style-src 'self' 'unsafe-inline'：CSS Modules 走外链，内联只用于
+        运行时改主题色（theme.ts 设 meta[name=theme-color] 与 :root 变量）。
+      · connect-src 'self'：中继请求（/dsh-relay、/api/v1/*、/ui/*）全部同源。
+        页面不直连任何第三方 API。
+      · frame-src 'self'：只允许嵌入本站的 /ui/<host>/（同源 iframe）。
+      · img-src / font-src 保留 data: blob:（内联图标与字体）。
+      · object-src 'none'、base-uri 'self'、form-action 'self'：收紧默认面。
+
+      注意：<meta> 形式的 CSP **不支持** frame-ancestors / report-uri / sandbox，
+      所以「远控页自己不能被嵌套」这条必须由 Caddy 的响应头下发
+      （见 dsh-link/ops/server/README.md 的 /remote/* 小节）。
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'"
+    />
+    <meta name="theme-color" content="#ffffff" />
+    <title>DSH 远程控制</title>
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>

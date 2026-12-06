@@ -1,0 +1,41 @@
+# dsh-link 被控端配置模板
+# 复制为 cordis.patch.yml 后填入真实值（该文件已 gitignore）
+- insert:
+    - id: dsh-link
+      name: dsh-link
+      config:
+        enabled: true
+
+        # 中继地址
+        relayUrl: "https://your-server.example.com/dsh-relay"
+
+        # 主机名：账号内唯一，小写
+        username: "my-laptop"
+
+        # 连接密码：绝不外传，远控端需填同一个
+        # 服务器只下发强度要求，看不到密码本身
+        password: "your-strong-password-here"
+
+        # 一次性设备接入码：在远控端登录账号后生成，填到这里
+        # 绑定成功后可以删掉这一行；过期就重新生成
+        bindCode: ""
+
+        # 主机显示名
+        hostLabel: "笔记本"
+
+        # 本机 DSH 监听端口
+        dshPort: 3080
+
+        # 设置页在 DSH 设置 → dsh-link 中；保存到
+        # $DSH_HOME/dsh-link/settings.json，重启 DSH 生效
+
+        # 长轮询挂起秒数（必须小于反代超时）
+        holdSeconds: 20
+
+        # 隧道：主动连中继，远控端经 /ui/<username>/ 访问本机 DSH
+        # 关闭后只能退回旧的轮询模式（无 UI 转发）
+        tunnelEnabled: true
+        # 一般留空，自动由 relayUrl 推导：/dsh-relay -> /dsh-tunnel（wss）
+        tunnelUrl: ""
+
+        logDir: ""

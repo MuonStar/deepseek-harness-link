@@ -1,0 +1,35 @@
+{
+  "name": "dsh-link-remote-web",
+  "version": "0.4.0",
+  "description": "dsh-link 远控端 Web：账号登录 → 选择被控设备 → iframe 嵌入目标 DSH（Fork 自 deepseek-ai/chat-demo，MIT）",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "rspack serve -c rspack.config.ts",
+    "build": "node scripts/build.mjs",
+    "type": "tsc -p tsconfig.json",
+    "lint": "oxlint src rspack.config.ts",
+    "format": "oxfmt --write .",
+    "build:raw": "rspack build -c rspack.config.ts"
+  },
+  "dependencies": {
+    "@noble/hashes": "^2.4.0",
+    "clsx": "2.1.1",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "zustand": "4.4.7"
+  },
+  "devDependencies": {
+    "@rspack/cli": "2.0.2",
+    "@rspack/core": "2.0.2",
+    "@rspack/dev-server": "2.0.1",
+    "@swc/helpers": "0.5.23",
+    "@types/node": "~20.9.2",
+    "@types/react": "~18.3.1",
+    "@types/react-dom": "~18.3.0",
+    "oxfmt": "0.48.0",
+    "oxlint": "1.63.0",
+    "typescript": "7.0.2"
+  }
+}
