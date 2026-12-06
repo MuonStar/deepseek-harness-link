@@ -8,7 +8,7 @@
 `transport failure for /api/session/prompt: HTTP 404` + `{gateway/internal}`，
 侧边栏、插件面板也成片 404。
 
-中继侧实测（24 小时）：`[tunnel] muon-laptop down` **25 次**、`up` 35 次，
+中继侧实测（24 小时）：`[tunnel] demo-laptop down` **25 次**、`up` 35 次，
 每次断开 30~100 秒。
 
 ### 根因
