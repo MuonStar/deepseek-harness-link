@@ -417,7 +417,7 @@ Content-Type: application/json
 
 ```http
 GET /api/v1/ui/ticket?host=<host>
-Authorization: Bearer ses_<...>
+Authorization: Bearer ses_<...>        # 或带会话 Cookie：Cookie: dsh-link-session=ses_<...>
 
 → 200
 {
@@ -540,6 +540,29 @@ Content-Length: <固定长度>
 | 单账号会话上限 | 10 | — | 新建会话时淘汰最旧的，防止会话表无限增长 |
 | 登出 | — | — | `POST /api/v1/account/logout` 只吊销当前令牌 |
 | 全端登出 | — | — | `POST /api/v1/account/sessions/revoke-all` 吊销该账号除当前外的所有会话 |
+
+#### 12.4.1 令牌的两种携带方式（relay 0.4.0 / 远控端 0.5.0 新增）
+
+令牌可以走 `Authorization: Bearer ses_xxx`，也可以走会话 Cookie
+（名字由 `policy.session_cookie_name` 决定，默认 `dsh-link-session`）：
+
+- 登录/注册成功时，relay 在响应里同时返回 `token` 字段**并**下发
+  `Set-Cookie: <name>=ses_xxx; Path=<session_cookie_path>; HttpOnly; SameSite=Lax; Max-Age=<session_ttl_days*86400>[; Secure]`。
+  `Secure` 由可信反代给的 `X-Forwarded-Proto` 决定，直连本机（本地调试走 http）时不带。
+- `Path` 取 `policy.session_cookie_path`，默认 `/`；线上建议填挂载前缀（如 `/dsh-relay`）。
+  默认值是 `/` 是因为反代剥掉了挂载前缀，relay 看不到它，只有部署者能写准。
+- 校验时**先看 Authorization 头，再看 Cookie**，但「优先」只对**形如 ses_xxx 的头**成立：
+  头以 `Bearer ses_` 开头就以头为准（令牌无效即 `401`，**不会**退回 Cookie）；
+  头缺失、不是 Bearer、或 Bearer 后面不是 `ses_` 前缀（例如误把主机凭据
+  `username.secret` 塞进来）时，按「没有头」处理，继续看 Cookie。
+  这一条是给远控端的真实状态让路：刷新后内存里没有令牌，请求只剩 Cookie，
+  而某些调用点仍可能带上一个不合法的 Authorization 头，不能因此把人踢下线。
+- 登出时无论令牌从哪来都吊销，并用**同一个 Path** 下发 `Max-Age=0` 的空 Cookie。
+- `Path` 为 `/` 时 Cookie 会随 `/ui/<host>/` 请求发到中继，隧道层在转发给被控端之前把它
+  连同门禁票据一起摘掉（被控端拿不到令牌本身）；收窄成挂载前缀后浏览器根本不会发。
+
+这样远控页刷新后不用重新登录：页面脚本读不到 HttpOnly Cookie，也就不必把令牌写进
+sessionStorage / localStorage（同源的被控端 iframe 能读走那些）。
 
 过期判定顺序：先看绝对过期，再看闲置过期，最后才看 UA 绑定。
 任一不满足即视为未登录（`401 not_logged_in`），客户端应清本地令牌重新登录。

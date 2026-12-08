@@ -42,6 +42,7 @@ RUN_ALL = [
     "test_ui_gate",
     "test_accounts_v2",
     "test_ui_ticket_api",
+    "test_session_cookie",
 ]
 
 

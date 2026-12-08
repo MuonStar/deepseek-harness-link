@@ -39,6 +39,17 @@
   flex-direction: column;
 }
 
+.boot {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 14px;
+}
+
 .loadingState {
   display: flex;
   flex: 1;

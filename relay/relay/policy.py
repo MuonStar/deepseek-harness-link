@@ -20,6 +20,10 @@ DEFAULT_POLICY = {
     "session_ttl_days": 7,           # 绝对上限（从创建算起）
     "session_idle_hours": 24,        # 闲置上限（从 last_seen 算起），0 = 关闭
     "session_bind_user_agent": False, # True 时 UA 变化即失效（多端/更新浏览器会误伤）
+    "session_cookie_name": "dsh-link-session",  # 账号会话 Cookie（HttpOnly，浏览器自动带上）
+    # 会话 Cookie 的 Path。默认 "/"（relay 看不到反代剥掉的挂载前缀）；
+    # 线上填挂载前缀（如 "/dsh-relay"）后，浏览器就不会把它发给 /ui 与同站其它服务。
+    "session_cookie_path": "/",
 
     # ---- 登录防爆破 ----
     "login_max_attempts": 5,         # 连续失败多少次锁号
@@ -105,6 +109,21 @@ def normalize(policy: dict | None) -> dict:
     if not re.match(r"^[A-Za-z][A-Za-z0-9_-]{0,40}$", name):
         raise ValueError("policy.ui_ticket_cookie_name 非法")
     out["ui_ticket_cookie_name"] = name
+
+    sname = str(out.get("session_cookie_name") or "").strip()
+    if not re.match(r"^[A-Za-z][A-Za-z0-9_-]{0,40}$", sname):
+        raise ValueError("policy.session_cookie_name 非法")
+    if sname == name:
+        raise ValueError("policy.session_cookie_name 不能与 ui_ticket_cookie_name 相同")
+    out["session_cookie_name"] = sname
+
+    raw_path = out.get("session_cookie_path")
+    spath = "/" if raw_path is None else str(raw_path).strip()
+    if not spath.startswith("/") or len(spath) > 256 or \
+            re.search(r"[\s;,\"\x00-\x1f]", spath):
+        raise ValueError(
+            "policy.session_cookie_path 必须以 / 开头，且不含空白、分号、逗号、引号或控制字符")
+    out["session_cookie_path"] = spath.rstrip("/") or "/"
 
     if out["password_max_length"] < out["password_min_length"]:
         raise ValueError("password_max_length 不能小于 password_min_length")

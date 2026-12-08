@@ -1,86 +1,44 @@
-// 账号会话：登录令牌只放内存（模块级变量），页面刷新即失效、必须重新登录。
+// 账号会话：令牌只放内存（模块级变量），跨刷新靠 relay 下发的 HttpOnly Cookie。
 //
-// 为什么不放 sessionStorage：远控页（/remote/）和被控端 UI（/ui/<host>/）在同一个
-// 站点下，被控端页面里的脚本只要拿到 window.parent.sessionStorage 就能把令牌
-// 读走，再拿去调 /api/v1/device/code 给自己签发接入码，把自己的设备永久绑进
-// 受害者账号。内存变量落在本模块的闭包里，任何同源页面（含父窗口）都拿不到。
+// 为什么不放 sessionStorage / localStorage：远控页（/remote/）和被控端 UI
+// （/ui/<host>/）在同一个站点下，被控端页面里的脚本只要拿到
+// window.parent.sessionStorage 就能把令牌读走，再拿去调 /api/v1/device/code
+// 给自己签发接入码，把自己的设备永久绑进受害者账号。
 //
-// 兼容逻辑：旧版本把会话写在 sessionStorage 的 `dsh-link.account` 里，
-// getAccountSession() 读到就迁移进内存并把那条记录删掉，升级后不需要重新登录。
+// 现在 relay 在登录/注册成功时下发一条 HttpOnly Cookie（见 relay/relay/api.py
+// 的 _session_cookie），浏览器自己带上，页面脚本（含同源 iframe）读不到。
+// 于是：
+//   * 本次页面生命周期内登录：内存里留着令牌，请求带 Authorization 头；
+//   * 刷新之后：内存令牌没了，restoreAccountSession() 用 Cookie 问
+//     /api/v1/account/me 把账号信息取回来，后续请求全靠 Cookie。
+// 两种来源 relay 都认（_session_token 先看头再看 Cookie）。
 
 export type AccountSession = {
-  token: string
+  /** 本次页面生命周期内登录拿到的令牌；刷新后由 Cookie 恢复时为空 */
+  token?: string
   username: string
   maxHosts: number
   at: number
 }
 
-/** 旧版本用的存储键，只用于一次性迁移，迁移完立刻删除 */
-const LEGACY_KEY = 'dsh-link.account'
-/** 会话绝对有效期 12 小时（服务端还有自己的 ttl，这里只是本地兜底） */
-const SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000
-
 /** 令牌只在这里：模块级内存，随页面卸载消失 */
 let session: AccountSession | null = null
 
-/** 把旧版本遗留在 sessionStorage 里的会话搬进内存，然后删掉原记录 */
-function migrateLegacy(): AccountSession | null {
-  try {
-    const raw = sessionStorage.getItem(LEGACY_KEY)
-    // 无论内容是否可用都删掉：令牌不应该继续躺在会话存储里
-    sessionStorage.removeItem(LEGACY_KEY)
-    if (!raw) {
-      return null
-    }
-    const obj = JSON.parse(raw)
-    if (!obj || typeof obj.token !== 'string' || !obj.token) {
-      return null
-    }
-    if (Date.now() - Number(obj.at || 0) > SESSION_MAX_AGE_MS) {
-      return null
-    }
-    return obj as AccountSession
-  } catch {
-    return null
-  }
-}
-
 export function getAccountSession(): AccountSession | null {
-  if (!session) {
-    session = migrateLegacy()
-  }
-  if (!session) {
-    return null
-  }
-  if (Date.now() - Number(session.at || 0) > SESSION_MAX_AGE_MS) {
-    session = null
-    return null
-  }
   return session
 }
 
 export function setAccountSession(s: AccountSession): void {
   session = s
-  // 顺手清掉可能还残留的旧记录
-  try {
-    sessionStorage.removeItem(LEGACY_KEY)
-  } catch {
-    // 隐私模式忽略
-  }
 }
 
 export function clearAccountSession(): void {
   session = null
-  try {
-    sessionStorage.removeItem(LEGACY_KEY)
-  } catch {
-    // 忽略
-  }
 }
 
 export function accountAuthHeaders(): Record<string, string> {
   const s = getAccountSession()
-  return s ? { Authorization: 'Bearer ' + s.token } : {}
+  return s?.token ? { Authorization: 'Bearer ' + s.token } : {}
 }
 
 function errorText(code: string, fallback: string): string {
@@ -155,6 +113,7 @@ export async function loginAccount(
 ): Promise<AccountSession> {
   const r = await fetch(base + '/api/v1/account/login', {
     method: 'POST',
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username, password }),
   })
@@ -175,6 +134,7 @@ export async function registerAccount(
 ): Promise<AccountSession> {
   const r = await fetch(base + '/api/v1/account/register', {
     method: 'POST',
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username, password, invite }),
   })
@@ -187,14 +147,38 @@ export async function registerAccount(
   }
 }
 
-export async function logoutAccount(base: string): Promise<void> {
-  const headers = accountAuthHeaders()
-  if (!headers.Authorization) {
-    return
+/**
+ * 页面加载时用 Cookie 把会话问回来（刷新后内存里没有令牌）。
+ * 没登录 / Cookie 失效返回 null；网络错误也按未登录处理，交给登录页重试。
+ */
+export async function restoreAccountSession(base: string): Promise<AccountSession | null> {
+  if (!base) {
+    return null
   }
+  try {
+    const r = await fetch(base + '/api/v1/account/me', {
+      credentials: 'include',
+      cache: 'no-store',
+    })
+    if (r.status === 401) {
+      return null
+    }
+    const j = await readJson<Record<string, unknown>>(r)
+    const username = typeof j.username === 'string' ? j.username : ''
+    if (!username) {
+      return null
+    }
+    return { username, maxHosts: Number(j.maxHosts || 3), at: Date.now() }
+  } catch {
+    return null
+  }
+}
+
+export async function logoutAccount(base: string): Promise<void> {
   await fetch(base + '/api/v1/account/logout', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...headers },
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json', ...accountAuthHeaders() },
     body: '{}',
   }).catch(() => undefined)
 }
@@ -205,6 +189,7 @@ export async function createDeviceCode(
 ): Promise<{ code: string; expiresAt: string; ttlSeconds: number }> {
   const r = await fetch(base + '/api/v1/device/code', {
     method: 'POST',
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json', ...accountAuthHeaders() },
     body: JSON.stringify(ttlMinutes ? { ttlMinutes } : {}),
   })
@@ -227,6 +212,7 @@ export type UiTicket = {
  */
 export async function fetchUiTicket(base: string, host: string): Promise<UiTicket> {
   const r = await fetch(base + '/api/v1/ui/ticket?host=' + encodeURIComponent(host), {
+    credentials: 'include',
     headers: accountAuthHeaders(),
   })
   const j = await readJson<Record<string, unknown>>(r)

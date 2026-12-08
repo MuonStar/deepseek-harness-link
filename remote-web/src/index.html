@@ -15,7 +15,12 @@
         运行时改主题色（theme.ts 设 meta[name=theme-color] 与 :root 变量）。
       · connect-src 'self'：中继请求（/dsh-relay、/api/v1/*、/ui/*）全部同源。
         页面不直连任何第三方 API。
-      · frame-src 'self'：只允许嵌入本站的 /ui/<host>/（同源 iframe）。
+      · frame-src 'self'：只允许嵌入**本站**的 /ui/<host>/（同源 iframe）。
+        如果 relay 在另一个域名（例如远控端放 remote.example.com、relay 放
+        relay.example.com），这条必须写成 frame-src https://relay.example.com；
+        否则 iframe 直接被拦，页面报 "Refused to frame"。
+        同理 connect-src 'self' 也要补上 relay 的来源——两处（这里与 Caddy
+        响应头）必须同步改，浏览器取交集。
       · img-src / font-src 保留 data: blob:（内联图标与字体）。
       · object-src 'none'、base-uri 'self'、form-action 'self'：收紧默认面。
 

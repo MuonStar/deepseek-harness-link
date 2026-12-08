@@ -9,26 +9,35 @@ import {
   clearAccountSession,
   getAccountSession,
   logoutAccount,
+  restoreAccountSession,
+  setAccountSession,
+  type AccountSession,
 } from '../services/link/account.js'
+import styles from './App.module.css'
+
+const LOGIN_HASH = '#/login'
+const userHash = (name: string) => '#/u/' + encodeURIComponent(name)
 
 /**
- * 远控端外壳：只负责三屏流程，聊天原型已整体删除。
+ * 远控端外壳：登录页与用户专属页是两个真实地址（hash 路由，静态托管下不用改服务器）。
  *
- *   AccountScreen（登录账号）→ LinkScreen（选设备 / 输入连接口令）→ DshFrame（嵌入被控端 DSH）
+ *   #/login        登录 / 注册
+ *   #/u/<账号名>    该账号的连接页（设备列表）→ 连上后嵌入被控端 DSH
  *
- * 每一屏都是"要么返回这一屏，要么往下走"，所以运行到这里必然停在其中一屏，
- * 不存在第四种返回分支。
+ * 刷新不丢登录：relay 下发的 HttpOnly Cookie 让 restoreAccountSession() 能把
+ * 会话问回来；连接票据在 sessionStorage，刷新后直接恢复已连接的 DSH。
+ *
+ * 连接口令**不跨组件保留**：只在 LinkScreen 里输入一次，用来解出 DSH token，
+ * 之后换票（relay /api/v1/ui/ticket）走账号会话，不再需要口令。
  */
 export const App = () => {
-  // 远控连接状态：未连接时先登录账号，再选设备
+  // undefined = 还在问 relay 当前是否已登录
+  const [account, setAccount] = useState<AccountSession | null | undefined>(
+    () => getAccountSession() ?? undefined,
+  )
   const [link, setLink] = useState(() => getStoredSession())
-  const [account, setAccount] = useState(() => getAccountSession())
-  // 连接口令**不跨组件保留**：只在 LinkScreen 里输入一次，用来解出 DSH token，
-  // 之后换票（relay /api/v1/ui/ticket）走账号会话，不再需要口令。
-  // 这样口令不驻留在 App 的 state 里，也没有机会被别的组件读到。
-  // 连接令牌必须属于当前账号；升级前留下的旧令牌或换账号后的令牌一律作废
-  const activeLink =
-    link && account && link.account === account.username ? link : null
+  // 手动改地址栏 hash 时触发一次纠正
+  const [routeTick, setRouteTick] = useState(0)
   // 语言只用于 <html lang> 与 Toast 文案；界面语言跟随系统/上次选择
   const locale = useSettings((state) => state.locale)
 
@@ -36,12 +45,60 @@ export const App = () => {
     document.documentElement.lang = locale
   }, [locale])
 
-  // 未登录：先登录账号
-  if (!account) {
-    return <AccountScreen onLoggedIn={setAccount} />
+  // 首次加载：内存里没有会话就用 Cookie 问一次
+  useEffect(() => {
+    if (getAccountSession()) {
+      return
+    }
+    let cancelled = false
+    void restoreAccountSession(getRelayUrl()).then((s) => {
+      if (!cancelled) {
+        setAccount(s)
+      }
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  useEffect(() => {
+    const onHashChange = () => setRouteTick((n) => n + 1)
+    window.addEventListener('hashchange', onHashChange)
+    return () => window.removeEventListener('hashchange', onHashChange)
+  }, [])
+
+  // 地址跟着登录状态走。用 replace 而不是 push：否则后退会回到一个立刻又被
+  // 纠正回去的地址，按几次都停在同一页。
+  useEffect(() => {
+    if (account === undefined) {
+      return
+    }
+    const want = account ? userHash(account.username) : LOGIN_HASH
+    if (window.location.hash !== want) {
+      window.history.replaceState(null, '', want)
+    }
+  }, [account, routeTick])
+
+  if (account === undefined) {
+    return <div className={styles.boot}>正在确认登录状态…</div>
   }
 
-  // 已登录但还没有属于该账号的连接
+  // 未登录：登录 / 注册页
+  if (!account) {
+    return (
+      <AccountScreen
+        onLoggedIn={(s) => {
+          setAccountSession(s)
+          setAccount(s)
+        }}
+      />
+    )
+  }
+
+  // 连接令牌必须属于当前账号；换账号后留下的旧令牌一律作废
+  const activeLink = link && link.account === account.username ? link : null
+
+  // 已登录但还没有属于该账号的连接：用户专属页（设备列表 + 连接）
   if (!activeLink) {
     return (
       <LinkScreen
@@ -49,6 +106,10 @@ export const App = () => {
         onLogout={() => {
           void logoutAccount(getRelayUrl())
           clearAccountSession()
+          // 连接票据属于"上一个登录态"：不清的话同一账号再登录，12 小时内
+          // 会在 sessionStorage 里找到旧票据，跳过连接口令直接进。
+          clearStoredSession()
+          setLink(null)
           setAccount(null)
         }}
         onConnected={(ticket, username) => {
@@ -69,7 +130,6 @@ export const App = () => {
       onDisconnect={() => {
         clearStoredSession()
         setLink(null)
-        window.location.reload()
       }}
     />
   )

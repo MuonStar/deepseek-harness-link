@@ -112,6 +112,7 @@ not a bug — it is what a content-aware HTTP/WebSocket reverse proxy does.
 | Connection password (unwraps the DSH token) | ❌ **never** | Never uploaded; used only for local scrypt derivation |
 | DSH token in plaintext | ❌ **never** | Relayed as DLS1 ciphertext; the relay has no key |
 | Account password | ⚠️ hash only | Sent at login; stored as a scrypt hash, never plaintext |
+| Account session cookie | ✅ **cleartext** | Issued and verified by the relay itself. `Path=/` means it also arrives with `/ui/*` requests; the tunnel strips it before forwarding to the controlled machine |
 | `/ui` request line, path, query string | ✅ **cleartext** | |
 | Page content (HTML / JS / CSS) | ✅ **cleartext** | Your UI structure and which sessions exist |
 | **Chat content, attachments, uploaded images** | ✅ **cleartext** | They ride in request/response bodies |
@@ -341,6 +342,12 @@ single-use.
    (or DSH settings → dsh-link).
 4. The plugin binds automatically on start. Once the device appears, enter the connection password.
 
+The sign-in page and the connect page are separate URLs: `#/login` while signed out, then
+`#/u/<account>` — your own page — once you sign in. **A page refresh does not sign you out**: the
+relay issues an HttpOnly session cookie at login, page scripts cannot read it, and the browser
+sends it for you. An already-connected device is restored after a refresh too. Use *Sign out* to
+switch accounts; it revokes the server-side session and clears the cookie.
+
 Accounts only see devices bound to them; the default quota is 3 hosts per account.
 
 Then just open `https://<your-host>/remote/` in a browser — **no app to install**. Adding it to the
@@ -358,12 +365,12 @@ home screen is close to native (responsive layout, CSP already in place).
 |---|---|---|---|
 | GET | `/health` | anyone | Health check |
 | GET | `/api/v1/config` | controller | Registration policy, quotas |
-| POST | `/api/v1/account/register` | controller | Register an account |
-| POST | `/api/v1/account/login` | controller | Log in |
-| POST | `/api/v1/account/logout` | controller | Log out |
+| POST | `/api/v1/account/register` | controller | Register an account (issues a session cookie) |
+| POST | `/api/v1/account/login` | controller | Log in (issues a session cookie) |
+| POST | `/api/v1/account/logout` | controller | Log out (revokes the session and clears the cookie) |
 | POST | `/api/v1/device/code` | controller | Generate a one-time device bind code |
 | POST | `/api/v1/device/bind` | controlled | Bind a device with a bind code |
-| GET | `/api/v1/account/me` | controller | My profile |
+| GET | `/api/v1/account/me` | controller | My profile (how a refresh recovers the session from the cookie) |
 | GET | `/api/v1/hosts` | both | Host list (scoped to your account with a session) |
 | POST | `/api/v1/register` | controlled | Register a host |
 | GET | `/api/v1/poll` | controlled | Long poll for requests |
@@ -372,7 +379,7 @@ home screen is close to native (responsive layout, CSP already in place).
 | POST | `/api/v1/request` | controller | Initiate a request |
 | GET | `/api/v1/result` | controller | Fetch ciphertext (once only) |
 | GET | `/api/v1/policy` | both | Password / session / ticket policy (public subset) |
-| GET | `/api/v1/ui/ticket?host=<host>` | controller | Mint a short-lived `/ui` ticket (requires `Bearer ses_xxx`) |
+| GET | `/api/v1/ui/ticket?host=<host>` | controller | Mint a short-lived `/ui` ticket (needs an account session: `Bearer ses_xxx` header or the session cookie) |
 | POST | `/api/v1/account/sessions/revoke-all` | controller | Revoke all other sessions of this account |
 | * | `/ui/<hostname>/*` | controller | DSH UI delivery (gated by `policy.ui_require_session`) |
 | * | `/dsh-tunnel` | controlled | The WSS tunnel dialed by the plugin |
@@ -418,10 +425,40 @@ startup** and print the offending key rather than booting half-configured.
 
 **`policy` (security)** — `password_min_length` 12, `password_max_length` 128,
 `require_mixed_chars` true, `require_mixed_kinds` 3, `session_ttl_days` 7, `session_idle_hours` 24,
+`session_cookie_name` "dsh-link-session" (must differ from `ui_ticket_cookie_name`),
+`session_cookie_path` "/" (set it to the mount prefix, e.g. "/dsh-relay", to keep the cookie away
+from `/ui` and other services on the same site),
 `login_max_attempts` 5, `login_lock_seconds` 900, `ui_require_session` true,
 `ui_ticket_ttl_seconds` 300, `request_per_host_per_minute` 12, `request_per_ip_per_minute` 30,
 `poll_per_ip_per_minute` 600, `cooldown_threshold` 5, `cooldown_steps_seconds` [60,300,900,3600],
 `forward_authorization` false.
+
+The session cookie is issued on successful login/registration as
+`HttpOnly; SameSite=Lax; Path=<session_cookie_path>`, with `Secure` decided by the
+`X-Forwarded-Proto` a trusted proxy sends (omitted for direct loopback debugging). `Path` defaults to
+`/` because the reverse proxy strips the mount prefix (`/dsh-relay`), so the relay never sees it —
+only the deployer can narrow it. **Set it to the mount prefix in production**: the browser then
+never sends the cookie to `/ui/<host>/` or to any other service on the same site. Left at `/`, the
+cookie rides along with `/ui` requests, and the tunnel layer strips it — together with the gate
+ticket — before forwarding to the controlled machine.
+
+**CORS and cross-origin deploys.** The remote page now sends `credentials: 'include'` on every
+request (after a refresh it may only have the cookie, no bearer token). A browser accepts that
+only when the response carries both `Access-Control-Allow-Origin: <exact origin>` and
+`Access-Control-Allow-Credentials: true`. The relay sends the latter for any origin listed in
+`allow_origins`; it is deliberately **not** sent when you configure `["*"]`, because the CORS
+spec forbids a wildcard origin with credentials — such a config can only serve anonymous
+requests. So a separately-hosted remote page keeps working, as long as its exact origin is listed.
+
+**Subpath vs. subdomain.** Subpath (the default: `/remote/` + `/dsh-relay/` + `/ui/` on one host)
+keeps everything same-origin. Splitting the relay onto its own subdomain (`relay.example.com`) buys
+you a real origin boundary between the remote page and the `/ui` iframe — the controlled machine's
+scripts can no longer reach `window.parent` — at the cost of: a CORS allowlist entry, adding the
+relay origin to both `connect-src` and `frame-src` (in `index.html` **and** the Caddy header; the
+browser intersects them), and keeping both names inside one registrable domain so `SameSite=Lax`
+still applies. It does **not** fix the iframe borrowing the session cookie to call relay APIs:
+`/ui` and the API share that subdomain, so they are still same-origin to the iframe. The Chinese
+README has the full comparison table (section 四, 部署形态).
 
 > The full table — every key, its allowed range, and what happens if you raise or lower it — is in
 > the Chinese README, section 八 (8.1 / 8.2).
@@ -489,7 +526,7 @@ bleed into one another.
 | Accounts | 16/16 |
 | Hardening details | 9/9 |
 | Transport and abuse protection | 5/5 |
-| CORS | 6/6 |
+| CORS (site origin / preflight / cross-origin credentials) | 23/23 |
 | Crypto (Node) | 13/13 |
 | Crypto (Python) | 6/6 |
 | End-to-end | 9/9 |
@@ -497,6 +534,7 @@ bleed into one another.
 | Tunnel on real hardware (dsh web) | 6/6 |
 | Tunnel over the public link | 3/3 |
 | Live remote-login chain | 10/10 |
+| Account session cookie (new) | 23/23 |
 
 ```bash
 # All relay suites in one shot (python on Windows, python3 on Linux/macOS)

@@ -1,5 +1,92 @@
 # 变更记录
 
+## v0.5.0-dev · 2026-12-08（远控端登录页与用户专属页拆分，刷新不再重输密码）+ relay 0.4.0
+
+### 现象
+远控页每刷新一次就要重新输一遍账号密码；登录页和连接页挤在同一个地址里，
+后退键分不清自己在哪一屏。
+
+### 根因
+账号令牌只放在模块内存里（`services/link/account.ts`），页面一卸载就没了；
+而连接票据在 sessionStorage，刷新能活。两者生命周期不一致，于是刷新必然掉登录。
+
+令牌不放 sessionStorage / localStorage 是**故意**的：`/remote/` 与被控端 `/ui/<host>/`
+同源，被控端页面里的脚本能读 `window.parent.sessionStorage` 把令牌偷走，
+再调 `/api/v1/device/code` 把自己的设备绑进受害者账号。
+
+### 改动
+
+**relay（必须升级，前端依赖它）**
+
+1. `policy` 新增 `session_cookie_name`（默认 `dsh-link-session`，不能与
+   `ui_ticket_cookie_name` 相同）与 `session_cookie_path`（默认 `/`，线上建议填挂载前缀
+   如 `/dsh-relay`；填了之后浏览器不会把 Cookie 发给 `/ui` 与同站其它服务）。
+2. 登录/注册成功时下发
+   `Set-Cookie: <name>=ses_xxx; Path=<session_cookie_path>; HttpOnly; SameSite=Lax; Max-Age=<session_ttl_days*86400>[; Secure]`。
+3. `_session_token()` 先看 `Authorization` 头、再看 Cookie（「优先」只对 `ses_` 令牌成立：
+   头里是 `ses_xxx` 且无效即未登录，**不**退回 Cookie；头缺失 / 非 Bearer /
+   不是 `ses_` 前缀时按「没有头」处理，继续看 Cookie）；登出时吊销令牌并用同一个 Path
+   下发 `Max-Age=0` 的空 Cookie。
+4. CORS 补 `Access-Control-Allow-Credentials: true`（只对 `allow_origins` 里的显式白名单
+   来源；配 `["*"]` 时不发）。远控端所有请求都带 `credentials: 'include'`，跨域时缺这一条
+   浏览器会把整个响应判成 CORS 失败——独立域名部署远控端在本次改动前（relay 0.3.x）
+   是能工作的，改成 Cookie 会话后不补这一条就直接坏掉。
+5. `Secure` 由可信反代给的 `X-Forwarded-Proto` 决定：relay 自己看到的连接永远是明文 http
+   （反代终止 TLS），直连本机（本地调试）时不带。
+6. 隧道层 `_strip_ticket_cookie` → `_strip_relay_cookies`：转发给被控端之前把会话 Cookie
+   连同门禁票据一起摘掉。`Path` 默认是 `/`（relay 看不到反代剥掉的挂载前缀），
+   此时 Cookie 会随 `/ui/<host>/` 请求进来——不摘就等于把中继账号令牌送进被控端机器；
+   收窄 `session_cookie_path` 后这一层仍然保留，作为配错时的兜底。
+
+**远控端（remote-web）**
+
+1. `account.ts`：删掉旧的 sessionStorage 迁移逻辑；新增 `restoreAccountSession()`，
+   页面加载时用 Cookie 问 `/api/v1/account/me` 把会话问回来；所有账号相关请求带
+   `credentials: 'include'`。
+2. `App.tsx`：改成 hash 路由——未登录 `#/login`，登录后 `#/u/<账号名>`；
+   地址用 `replaceState` 纠正（手动改 hash 也会被纠正回自己的专属页）；
+   断开连接不再 `window.location.reload()`。
+3. 刷新后已连接的设备自动恢复（连接票据仍在 sessionStorage）。
+4. 退出账号时连 sessionStorage 里的连接票据一起清掉：否则同一账号再登录，
+   12 小时内会跳过连接口令直接进上一个连接。
+
+### 验证
+- 新增 `test/test_session_cookie.py`（23 项）：Cookie 属性、Secure 判定、只带 Cookie 过
+  `/account/me` / `/hosts` / `/ui/ticket` / `/device/code`、伪造 Cookie、头优先于 Cookie、
+  登出清 Cookie 并吊销、收窄 Path（含登出用同一 Path 清 Cookie）、
+  隧道不把中继凭证转发给被控端。
+- 现有 12 个老套件全部通过，无回归；`_runone.py all` 已把新套件排进去（此前漏挂，
+  一键跑全部时根本跑不到这 23 项）。
+- 本机实跑（同源静态代理 + 本机 relay + 内置浏览器）：
+  登录 → 跳到 `#/u/verifyuser` → 刷新仍停在专属页、`/api/v1/account/me` 200、
+  `document.cookie` 为空（脚本读不到令牌）→ 退出后刷新停在 `#/login`。
+- 收窄 Path 实跑（relay 配 `session_cookie_path=/dsh-relay`，代理把 relay 挂在该前缀下）：
+  登录 → 刷新仍登录；同站其它路径的请求**不带**会话 Cookie，`/dsh-relay/api/v1/account/me` 正常 200。
+
+### 部署注意
+- **relay 必须先升级**；旧 relay 不下发 Cookie，刷新后仍会掉登录（其余功能不受影响）。
+- 不改 `config.json` 也能跑（`session_cookie_name` / `session_cookie_path` 都有默认值）；
+  **建议在 `policy` 段加一行 `"session_cookie_path": "/dsh-relay"`**（换成你自己的挂载前缀），
+  把会话 Cookie 限制在 relay 自己的路径下。
+- 页面与 relay 必须同站点（`SameSite=Lax` + 页面 CSP 的 `connect-src 'self'` 本来就要求同源），
+  跨站部署时刷新会掉登录。
+- **独立域名部署远控端要补 CORS**：远控端现在所有请求都带 `credentials: 'include'`，
+  浏览器要求响应同时有 `Access-Control-Allow-Origin: <具体来源>` 与
+  `Access-Control-Allow-Credentials: true`。relay 已按 `allow_origins` 的**显式白名单**
+  下发后者（`allow_origins: ["*"]` 时不发——规范禁止 `ACAO="*"` 带凭据，那种配置下
+  跨域带 Cookie 必然失败，只能用于匿名访问）。
+- **残余风险（未消除，属架构级）**：`Path=/` 时同源的 `/ui/<host>/` 里的被控端脚本
+  虽然读不到 HttpOnly Cookie 的内容，但可以借浏览器自动带上它去调
+  `/api/v1/device/code` 等接口，且这个窗口从"本页生命周期"拉长到了
+  `session_ttl_days`（默认 7 天）。隧道层摘 Cookie 只挡住"转发给被控端机器"，
+  挡不住这条同源调用路径。要彻底消除，必须把 `/ui` 挪到另一个来源（独立域名），
+  或把 `session_cookie_path` 收窄到挂载前缀（浏览器就不再把 Cookie 发给 `/ui`）。
+  **线上请务必收窄 Path。** 把 relay 拆到子域**不能**解决这一条：`/ui` 与 API 仍在
+  同一个子域里，对 iframe 而言还是同源，只是去掉了「远控页 ↔ iframe」那层同源。
+  两种形态的完整对比见 README「部署形态：子路径 vs 子域」。
+
+---
+
 ## v0.4.10-dev · 2026-12-07（修：隧道无心跳导致周期性断连）+ 插件 0.3.10
 
 ### 现象

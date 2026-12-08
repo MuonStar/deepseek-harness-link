@@ -120,7 +120,10 @@ function toError(code: string, extra?: { retryAfterSeconds?: number }): ConnectE
 /** 拉取在线主机列表 */
 export async function listHosts(baseOverride?: string): Promise<HostInfo[]> {
   const base = baseOverride ? normalizeRelay(baseOverride) : relayBase()
-  const r = await fetch(base + '/api/v1/hosts', { headers: accountAuthHeaders() })
+  const r = await fetch(base + '/api/v1/hosts', {
+    credentials: 'include',
+    headers: accountAuthHeaders(),
+  })
   if (r.status === 401) {
     throw new Error('登录已失效，请重新登录账号')
   }
@@ -160,6 +163,7 @@ export async function connect(
   onProgress?.('正在请求主机 ' + username + ' …')
   const reqResp = await fetch(base + '/api/v1/request', {
     method: 'POST',
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json', ...accountAuthHeaders() },
     body: JSON.stringify({ username, note: 'web-' + deviceTag() }),
   })
@@ -179,6 +183,7 @@ export async function connect(
   while (Date.now() < deadline) {
     await sleep(1200)
     const r = await fetch(base + '/api/v1/result?requestId=' + encodeURIComponent(rid), {
+      credentials: 'include',
       headers: accountAuthHeaders(),
     })
     const j = await r.json().catch(() => ({}))

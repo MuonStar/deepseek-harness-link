@@ -1,6 +1,6 @@
 {
   "name": "dsh-link-remote-web",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "dsh-link 远控端 Web：账号登录 → 选择被控设备 → iframe 嵌入目标 DSH（Fork 自 deepseek-ai/chat-demo，MIT）",
   "license": "MIT",
   "private": true,

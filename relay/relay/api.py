@@ -15,7 +15,7 @@ from . import uiticket
 from .accounts import Accounts
 from .store import Store, ts_after, utcnow, POLICY, valid_username
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 # 注册策略只认这三个精确值。写成 "Invite"/""/None 之类一律视为配置错误——
 # 旧实现会让它们静默落到"开放注册且不消费邀请码"的分支（审计 P2-4）。
@@ -263,6 +263,22 @@ class RelayHandler(BaseHTTPRequestHandler):
             return True
         return lowered in self._self_origins()
 
+    def _cors_only_wildcard(self, origin: str) -> bool:
+        """该来源是不是**只**靠 "*" 才被放行的（显式列出的来源不算）。
+
+        只有这时才必须省掉 Access-Control-Allow-Credentials：规范禁止把
+        ACAO="*" 与凭据一起用，浏览器会直接拒掉整个响应。而 site_origin /
+        请求自身同源 / 显式白名单里的来源都是具体值，照常带凭据头。
+        """
+        if not origin or "*" not in self.allow_origins:
+            return False
+        lowered = origin.lower()
+        if origin in self.allow_origins:
+            return False
+        if self.site_origin and lowered == self.site_origin.lower():
+            return False
+        return lowered not in self._self_origins()
+
     def _cors_origin(self) -> str:
         """回显请求方 Origin；不在白名单一律返回空（不带 ACAO）。"""
         origin = (self.headers.get("Origin") or "").strip()
@@ -270,13 +286,24 @@ class RelayHandler(BaseHTTPRequestHandler):
             return ""
         return origin if self._origin_allowed(origin) else ""
 
-    def _send(self, code: int, obj, close: bool = False) -> None:
+    def _send(self, code: int, obj, close: bool = False,
+              cookies: tuple | list | None = None) -> None:
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         origin = self._cors_origin()
         if origin:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
+            # 账号会话现在可以只靠 Cookie 携带（页面刷新后没有 Bearer 头），
+            # 远控端的请求一律 credentials: 'include'。跨域时浏览器只认
+            # "ACAO 回显具体来源 + Access-Control-Allow-Credentials: true"
+            # 这一对，缺一个就把整个响应判成 CORS 失败。
+            # 通配 "*" 下**不能**带这一条（CORS 规范禁止，浏览器直接拒绝），
+            # 所以只在显式白名单来源上发。
+            if not self._cors_only_wildcard(origin):
+                self.send_header("Access-Control-Allow-Credentials", "true")
+        for ck in (cookies or ()):
+            self.send_header("Set-Cookie", ck)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -327,11 +354,81 @@ class RelayHandler(BaseHTTPRequestHandler):
         return user.lower(), secret
 
     def _session_token(self) -> str:
+        """账号会话令牌：Authorization 头优先，其次会话 Cookie。
+
+        Cookie 是给"浏览器刷新后还要保持登录"用的：令牌 HttpOnly，页面脚本
+        读不到，也就不用再把它塞进 sessionStorage（同源 iframe 能读走）。
+        两条来源都认，登录刚返回的令牌（走头）与刷新后的 Cookie 都能用。
+        """
         raw = (self.headers.get("Authorization") or "").strip()
-        if not raw.lower().startswith("bearer "):
-            return ""
-        token = raw[7:].strip()
+        if raw.lower().startswith("bearer "):
+            token = raw[7:].strip()
+            if token.startswith("ses_"):
+                # 形如 ses_ 的头独占优先：无效就是未登录，不退回 Cookie
+                # （防"头里是别人的坏令牌、Cookie 里是自己"这种混淆）
+                return token
+        # 头缺失 / 不是 Bearer / Bearer 后面不是 ses_（例如误塞了主机凭据
+        # username.secret）：一律按"没有头"处理，继续看 Cookie。
+        # 远控端刷新后内存里没有令牌，只剩 Cookie；这条路径不能因为
+        # 某个调用点顺手带了个不合法的 Authorization 头就把人踢下线。
+        token = self._cookie_value(self._session_cookie_name())
         return token if token.startswith("ses_") else ""
+
+    # ---------- 会话 Cookie ----------
+
+    def _session_cookie_name(self) -> str:
+        return str(self._p("session_cookie_name", "dsh-link-session")
+                   or "dsh-link-session")
+
+    def _cookie_value(self, name: str) -> str:
+        raw = self.headers.get("Cookie") or ""
+        for seg in raw.split(";"):
+            seg = seg.strip()
+            if not seg:
+                continue
+            key, _, value = seg.partition("=")
+            if key.strip() == name:
+                return value.strip()
+        return ""
+
+    def _cookie_secure(self) -> bool:
+        """Secure 该不该带：relay 自己看到的连接永远是明文 http（反代终止 TLS），
+        所以只能看可信反代给的 X-Forwarded-Proto。直连时只有本机回环
+        （本地调试走 http）才不带 Secure，其余一律带上。
+        """
+        peer = self.client_address[0]
+        if peer in self.trusted_proxies:
+            proto = (self.headers.get("X-Forwarded-Proto") or "").strip().lower()
+            if proto:
+                return proto == "https"
+        return peer not in ("127.0.0.1", "::1")
+
+    def _session_cookie(self, token: str, max_age: int) -> str:
+        """组装会话 Cookie。
+
+        Path 默认是 /：反代把挂载前缀（如 /dsh-relay）剥掉了，relay 看不到它，
+        只能靠部署者在 policy.session_cookie_path 里写。写成挂载前缀后浏览器
+        就不会把 Cookie 发给 /ui/<host>/ 和同站其它服务；保持 / 时它会随
+        /ui 请求进来，由隧道层在转发给被控端之前摘掉
+        （见 tunnel.py 的 _strip_relay_cookies）——所以隧道那一层无论配什么都留着。
+        """
+        parts = ["%s=%s" % (self._session_cookie_name(), token),
+                 "Path=%s" % self._session_cookie_path(),
+                 "HttpOnly", "SameSite=Lax",
+                 "Max-Age=%d" % max(0, int(max_age))]
+        if self._cookie_secure():
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def _session_cookie_path(self) -> str:
+        path = str(self._p("session_cookie_path", "/") or "/").strip()
+        # 去掉结尾斜杠（"/x/" 与 "/x" 对浏览器等价，但根路径必须保留 "/"）
+        if len(path) > 1:
+            path = path.rstrip("/") or "/"
+        return path
+
+    def _session_cookie_max_age(self) -> int:
+        return max(0, int(self._p("session_ttl_days", 7) or 7)) * 86400
 
     # ---------- 并发闸门与兜底 ----------
 
@@ -442,6 +539,8 @@ class RelayHandler(BaseHTTPRequestHandler):
         if allowed and origin:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
+            if not self._cors_only_wildcard(origin):
+                self.send_header("Access-Control-Allow-Credentials", "true")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
             self.send_header("Access-Control-Max-Age", "86400")
@@ -509,7 +608,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         self._send(404, {"ok": False, "error": "not_found"})
 
     def _session(self) -> dict | None:
-        """从 Authorization: Bearer ses_xxx 解析会话。
+        """解析会话：Authorization: Bearer ses_xxx 优先，其次会话 Cookie。
 
         把 UA 一起传下去：policy.session_bind_user_agent 打开时，
         会话只对签发时的 UA 有效（防 token 被拷到别处复用）。
@@ -706,7 +805,8 @@ class RelayHandler(BaseHTTPRequestHandler):
         token = self._create_session(acc["id"], ua)
         self.store.audit("account_register", username, ip)
         self._send(200, {"ok": True, "username": acc["username"], "token": token,
-                         "maxHosts": max_hosts, "adoptedHosts": adopted})
+                         "maxHosts": max_hosts, "adoptedHosts": adopted},
+                   cookies=[self._session_cookie(token, self._session_cookie_max_age())])
 
     def _account_login(self, ip: str) -> None:
         if not self.login_limit.allow(ip):
@@ -751,13 +851,16 @@ class RelayHandler(BaseHTTPRequestHandler):
         token = self._create_session(acc["id"], ua)
         self.store.audit("account_login", username, ip)
         self._send(200, {"ok": True, "username": acc["username"], "token": token,
-                         "maxHosts": acc["max_hosts"]})
+                         "maxHosts": acc["max_hosts"]},
+                   cookies=[self._session_cookie(token, self._session_cookie_max_age())])
 
     def _account_logout(self, ip: str) -> None:
         token = self._session_token()
         if token:
             self.accounts.revoke_session(token)
-        self._send(200, {"ok": True})
+        # 无论令牌从哪来都清 Cookie：否则浏览器会一直带着一个已吊销的令牌
+        self._send(200, {"ok": True},
+                   cookies=[self._session_cookie("", 0)])
 
     def _account_revoke_all(self, ip: str) -> None:
         """吊销该账号除当前会话外的所有会话（审计 P1-2）。"""

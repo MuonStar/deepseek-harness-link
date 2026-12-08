@@ -3,7 +3,11 @@ import json, os, socket, sys, tempfile, threading, time
 import urllib.error
 import urllib.request
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "relay"))
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _HERE)                                   # 让 import _tmp 生效
+sys.path.insert(0, os.path.join(os.path.dirname(_HERE), "relay"))
+
+import _tmp                                                     # noqa: E402 导入即打补丁（系统 TEMP 不可写时改到工作区）
 
 from relay.accounts import Accounts
 from relay.api import serve

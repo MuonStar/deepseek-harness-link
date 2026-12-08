@@ -380,6 +380,15 @@ handle /remote/* {
   `X-Frame-Options` 只是老浏览器兜底。
 - `connect-src 'self'` 能覆盖 `/dsh-relay`、`/ui`、`/dsh-tunnel` 全部同源请求。
   如果远控端要连别的域名的中继，把它加进 `connect-src`。
+- **把 relay 拆到子域（`relay.example.com`）就不再是同源了**，除了上一条，还要：
+  ① 给 `/remote/` 的 `frame-src` 加 `https://relay.example.com`（否则 iframe 被 CSP 拦下；
+     远控页 `src/index.html` 里的 `<meta>` 与这里必须同时改，浏览器取交集）；
+  ② relay 的 `allow_origins` 显式写上远控端的来源——命中白名单才回
+     `Access-Control-Allow-Credentials`，否则带 Cookie 的跨域请求全被浏览器拒掉；
+  ③ 两个域名必须在**同一个站点**下（同一个可注册域的子域）。会话 Cookie 是
+     `SameSite=Lax`，跨站点时浏览器根本不发；换成完全不同的域名就得
+     `SameSite=None; Secure`，而 relay 目前不下发这个值。
+  详见 README 的「部署形态：子路径 vs 子域」一节。
 - 如果升级后 Mermaid 渲染失败并报 `EvalError`，再考虑给 `script-src` 加
   `'unsafe-eval'`——这是明确的降级，加之前先确认版本里的 Mermaid 没有别的绕法。
 - **不要**给 `/ui/*` 加 CSP `default-src 'self'`：那里转发的是被控端 DSH 自己的页面，

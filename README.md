@@ -122,6 +122,7 @@
 | 连接密码（解 DSH token 用） | ❌ **看不到** | 从不上传，只在两端本地参与 scrypt 派生 |
 | DSH token 明文 | ❌ **看不到** | 以 DLS1 密文中转，中继没有密钥 |
 | 账号密码 | ⚠️ 仅哈希 | 登录时发给中继；库里只存 scrypt 哈希，不存明文 |
+| 账号会话 Cookie | ✅ **明文可见** | relay 自己下发并校验；`Path=/` 让它也随 `/ui/*` 请求进来，隧道层转发给被控端前会摘掉 |
 | `/ui` 请求行、路径、查询串 | ✅ **明文可见** | |
 | 页面内容（HTML / JS / CSS） | ✅ **明文可见** | 你的界面长什么样、有哪些会话 |
 | **对话内容、附件、上传的图片** | ✅ **明文可见** | 随请求/响应体一起过中继 |
@@ -292,6 +293,31 @@ dsh-link/
 > 可读写文件、执行命令、改设置、读取全部历史对话与附件。
 > **"中继看不到 token"不构成安全边界**——它拿着等价的东西。
 
+### 部署形态：子路径 vs 子域
+
+两种都有人用，差别**不在 relay 代码里**，而在浏览器的同源/同站模型上。
+默认形态是子路径（`https://<host>/remote/` + `/dsh-relay/` + `/ui/` + `/dsh-tunnel`），
+下面只讲换成子域（`https://remote.example.com/` + `https://relay.example.com/`）会变什么。
+
+| 维度 | 子路径（默认） | 子域 |
+|---|---|---|
+| 同源（origin = scheme+host+port） | ✅ 全部同源 | ❌ 两个源，所有 API 都跨域 |
+| 会话 Cookie 的可见范围 | `Path=/` 时会发给本站所有路径（`/remote`、`/ui`、别的服务）。填了 `session_cookie_path` 才收窄 | 只能填 `/`（子域上没有前缀可收窄），发给该子域上全部路径；但远的那个域一个字节都收不到 |
+| 前端与 iframe（`/ui`）之间 | ❌ **同源**：iframe 里的被控端脚本能拿到 `window.parent`，也读得到父页的一切 | ✅ **跨源**：两侧互不可见，`window.parent` 访问被浏览器拦下 |
+| iframe 借浏览器自带 Cookie 调中继 API | ⚠️ 同源，直接调得动（`Path=/` + `SameSite=Lax` 都成立） | ⚠️ **仍然调得动**——`/ui` 和 API 在同一个子域，对 iframe 来说还是同源。要彻底断掉得把 `/ui` 再拆到第三个 origin |
+| 跨域 CORS | 不需要（全同源） | ❌ 必须给 `allow_origins` 写显式来源；命中才回 `Access-Control-Allow-Credentials`，缺了浏览器因 `credentials: 'include'` 直接拒 |
+| CSP | `connect-src 'self'`、`frame-src 'self'` 就够 | ❌ `connect-src` 与 `frame-src` 都要补 `https://relay.example.com`；`index.html` 的 `<meta>` 与 Caddy 响应头**两处都要改**（取交集） |
+| `SameSite` | `Lax` 无所谓 | `Lax` 靠**同站**成立 → 两个域名必须是同一个可注册域的子域（`remote.example.com` + `relay.example.com`）。换成 `foo.com` + `bar.net` 就得 `SameSite=None; Secure`，而 relay 现在不下发这个值 |
+| 部署成本 | 一份 Caddy 站点块 | 多一个站点块 + DNS + 证书；`allow_origins` 与 CSP 两处都要对齐 |
+
+> 一句话：**子域换来的是「远控页 ↔ 被控端页面」的跨源隔离，以及不用精调 `Path`；
+> 代价是多一处 CORS、多两处 CSP、以及两个域名必须同站。** 它**不解决**
+> 「被控端页面借浏览器自带 Cookie 调中继 API」——`/ui` 和 API 仍在同一个子域里，
+> 对 iframe 来说依旧同源。想彻底断掉，只有把 `/ui` 也拆到第三个 origin。
+>
+> 如果只是自用、又不想改 Caddy，子路径 + `"session_cookie_path": "/dsh-relay"`
+> 是更省事的那条路（`Path` 收窄后浏览器根本不把会话 Cookie 发给 `/ui`）。
+
 ---
 
 ## 五、当前状态
@@ -313,7 +339,7 @@ dsh-link/
 | 账号体系 | 16/16 |
 | 加固细节 | 9/9 |
 | 传输与滥用防护 | 5/5 |
-| CORS | 6/6 |
+| CORS（站点自身 / 预检 / 跨域凭据） | 23/23 |
 | 加密（Node） | 13/13 |
 | 加密（Python） | 6/6 |
 | 端到端 | 9/9 |
@@ -321,6 +347,7 @@ dsh-link/
 | 隧道真机（dsh web） | 6/6 |
 | 隧道公网链路 | 3/3 |
 | 远控登录链路（线上） | 10/10 |
+| 账号会话 Cookie（新） | 23/23 |
 
 ```bash
 # 一键跑全部中继测试（Windows 用 python，Linux/macOS 用 python3）
@@ -373,6 +400,11 @@ pwsh -NoProfile -File ops/install-git-hooks.ps1       # 装成 pre-commit 钩子
 2. 登录后生成一次性设备接入码（15 分钟有效）。
 3. 在要被控的电脑上安装插件，把接入码填进 `bindCode`（或 DSH 设置 → dsh-link）。
 4. 插件启动后自动绑定设备；远控页出现设备后，输入连接密码进入。
+
+登录页与连接页是两个地址：未登录停在 `#/login`，登录后跳到自己的专属页
+`#/u/<账号名>`。**刷新页面不会掉登录**——relay 在登录时下发一条 HttpOnly 会话
+Cookie，页面脚本读不到它，浏览器自己带上；已连接的设备也会在刷新后自动恢复。
+想换账号就点「退出账号」（会同时吊销服务端会话并清掉 Cookie）。
 
 账号只能看到自己绑定的设备；默认每个账号 3 台。邀请码生成与部署见
 [ops/server/README.md](ops/server/README.md)。
@@ -444,12 +476,12 @@ config:
 |---|---|---|---|
 | GET | `/health` | 任何人 | 健康检查 |
 | GET | `/api/v1/config` | 远控端 | 注册策略、配额 |
-| POST | `/api/v1/account/register` | 远控端 | 注册账号 |
-| POST | `/api/v1/account/login` | 远控端 | 登录 |
-| POST | `/api/v1/account/logout` | 远控端 | 登出 |
+| POST | `/api/v1/account/register` | 远控端 | 注册账号（成功即下发会话 Cookie） |
+| POST | `/api/v1/account/login` | 远控端 | 登录（成功即下发会话 Cookie） |
+| POST | `/api/v1/account/logout` | 远控端 | 登出（吊销会话并清 Cookie） |
 | POST | `/api/v1/device/code` | 远控端 | 生成一次性设备接入码 |
 | POST | `/api/v1/device/bind` | 被控端 | 用接入码绑定设备 |
-| GET | `/api/v1/account/me` | 远控端 | 我的信息 |
+| GET | `/api/v1/account/me` | 远控端 | 我的信息（刷新后凭 Cookie 恢复登录） |
 | GET | `/api/v1/hosts` | 两端 | 主机列表（带会话时只返回自己的） |
 | POST | `/api/v1/register` | 被控端 | 注册主机 |
 | GET | `/api/v1/poll` | 被控端 | 长轮询取请求 |
@@ -458,7 +490,7 @@ config:
 | POST | `/api/v1/request` | 远控端 | 发起请求 |
 | GET | `/api/v1/result` | 远控端 | 取密文（只一次） |
 | GET | `/api/v1/policy` | 两端 | 口令/会话/票据策略（公开子集） |
-| GET | `/api/v1/ui/ticket?host=<host>` | 远控端 | 换 `/ui` 短时票据（需 `Bearer ses_xxx`） |
+| GET | `/api/v1/ui/ticket?host=<host>` | 远控端 | 换 `/ui` 短时票据（需账号会话：`Bearer ses_xxx` 头或会话 Cookie） |
 | POST | `/api/v1/account/sessions/revoke-all` | 远控端 | 吊销本账号除当前外的所有会话 |
 | * | `/ui/<hostname>/*` | 远控端 | DSH UI 分发（受 `policy.ui_require_session` 门禁） |
 | * | `/dsh-tunnel` | 被控端 | 插件主动连的 WSS 隧道 |
@@ -584,6 +616,15 @@ config:
 | `session_ttl_days` | 7 | 1–365 | 手机少登录，但令牌被盗后的可用窗口更长 | 1 天最安全，代价是每天都要重新登录 |
 | `session_idle_hours` | 24 | 0–720（0=关闭闲置过期） | 闲置容忍更久 | 太小会误杀正常使用者；0 = 只按绝对过期 |
 | `session_bind_user_agent` | false | bool | 开启后 UA 一变即失效，防盗用更狠 | 保持 false：浏览器更新/多端切换会频繁误伤 |
+| `session_cookie_name` | `dsh-link-session` | `^[A-Za-z][A-Za-z0-9_-]{0,40}$`，且不能与 `ui_ticket_cookie_name` 相同 | — | 同一域名下跑多套 relay 时改成不同名字，否则互相覆盖对方的会话 Cookie |
+| `session_cookie_path` | `/` | 必须以 `/` 开头，不含空白/分号/逗号/引号/控制字符 | — | 保持 `/` 时 Cookie 会发给同站所有路径（含 `/ui` 与同站其它服务）；填挂载前缀（如 `/dsh-relay`）后只发给 relay，暴露面最小 |
+
+> 会话 Cookie 由 relay 在登录/注册成功时下发：`HttpOnly; SameSite=Lax; Path=<session_cookie_path>`，
+> `Secure` 按可信反代给的 `X-Forwarded-Proto` 决定（直连本机调试时不带）。
+> `Path` 默认是 `/`，因为反代把挂载前缀（如 `/dsh-relay`）剥掉了，relay 看不到它，
+> 只能由部署者写进 `policy`。**建议线上填成挂载前缀**：这样浏览器根本不会把 Cookie
+> 发给 `/ui/<host>/` 和同站其它服务。保持 `/` 时它会随 `/ui` 请求发到中继，
+> 隧道层在转发给被控端之前会把它连同门禁票据一起摘掉（被控端拿不到令牌本身）。
 
 #### 登录防爆破
 
@@ -640,7 +681,7 @@ config:
 | 键 | 作用 |
 |---|---|
 | `ui_ticket_secret` | 签 `/ui` 票据的 HMAC 密钥。缺失时程序会生成 `secrets.token_urlsafe(48)` 并尝试写回 config.json（原子替换 + 0600）；**但 relay 以 `dsh-relay` 用户运行、config.json 是 `root:dsh-relay 640`，它写不回去**，于是密钥只在本次进程有效、重启就换，已签发票据全部失效。所以请由 root 预置一次（安装脚本与 `harden-relay.sh` 都会提示）。不要在多台 relay 间复制；泄露等于任何人可自签任意主机的票据 |
-| `allow_origins` | CORS 白名单。空数组 = 只允许 `relay_host` 自身来源（不再等于"放开所有"）。填具体域名可支持独立部署的远控端 |
+| `allow_origins` | CORS 白名单。空数组 = 只允许 `relay_host` 自身来源（不再等于"放开所有"）。填具体域名可支持独立部署的远控端：命中白名单时响应会带 `Access-Control-Allow-Credentials: true`（远控端所有请求都带 `credentials: 'include'`，缺这一条浏览器会判成 CORS 失败）。**不要写 `["*"]`**——规范禁止通配来源带凭据，那种配置下跨域会话必然失效，只能用于匿名访问 |
 | `registration` | `open`（任何人可注册）/ `invite`（需邀请码）/ `closed`（关闭）。写错值会让服务拒绝启动，不再静默落到 open |
 
 预置票据密钥：

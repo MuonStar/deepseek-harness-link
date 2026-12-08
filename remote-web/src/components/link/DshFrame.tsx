@@ -8,10 +8,18 @@
 // 把远控端的账号令牌读走，再拿去打 /api/v1/device/code 给自己签接入码，
 // 从而把攻击者的设备永久绑进受害者账号。修这一条分两层：
 //
-//   1) 拿掉「可被偷的东西」：账号令牌从 sessionStorage 移进模块内存
-//      （services/link/account.ts），连接口令也不再常驻（App.tsx）。
+//   1) 拿掉「可被偷的东西」：账号令牌不再写进任何页面存储——本次页面生命周期
+//      内只在模块内存里（services/link/account.ts），跨刷新靠 relay 下发的
+//      HttpOnly Cookie（脚本读不到）。连接口令也不再常驻（App.tsx）。
 //      这一层不依赖任何浏览器特性，永远生效。
 //   2) 缩窄 iframe 的能力面：优先给它加 sandbox。
+//
+//   注意 Cookie 的 Path 只能是 /，所以它同样会随 /ui/<host>/ 请求发到中继；
+//   隧道层在转发给被控端之前会把它连同门禁票据一起摘掉
+//   （relay/relay/tunnel.py 的 _strip_relay_cookies），被控端拿不到令牌本身。
+//   同源脚本仍能借浏览器自动带上的 Cookie 直接调中继 API——这与旧方案里
+//   劫持 window.parent.fetch 读到 Authorization 头是同一级风险，要彻底消除
+//   得把 /ui 挪到另一个来源。
 //
 // ── 关于 sandbox 的取舍（务必先读完再改）────────────────────────────────────
 // 审计要求「sandbox 且不给 allow-same-origin」。这条路在当前架构下走不通，

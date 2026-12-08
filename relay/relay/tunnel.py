@@ -989,19 +989,26 @@ class TunnelHandler(socketserver.BaseRequestHandler):
                    or self.limits.get("ui_ticket_cookie_name")
                    or "dsh-link-ui")
 
-    def _strip_ticket_cookie(self, raw):
-        """从 Cookie 头里摘掉门禁票据，只把业务 Cookie 交给被控端。
+    def _session_cookie_name(self):
+        """账号会话 Cookie 名（api 层下发的那一个，Path=/ 会随 /ui 请求一起发过来）。"""
+        return str(self.policy.get("session_cookie_name") or "dsh-link-session")
 
-        票据是"中继与浏览器之间"的凭证，被控端 DSH 既用不到也不该看到；
-        透传只会把它送进对方的应用日志/崩溃转储。
+    def _strip_relay_cookies(self, raw):
+        """从 Cookie 头里摘掉中继自己的凭证，只把业务 Cookie 交给被控端。
+
+        要摘两条：
+          * 门禁票据：浏览器与中继之间的凭证，被控端 DSH 用不到也不该看到；
+          * 账号会话：api 层下发的 Cookie 是 Path=/（反代剥掉了挂载前缀，
+            relay 写不出更窄的 Path），所以它会跟着 /ui/<host>/ 请求进来。
+            不摘就等于把中继账号令牌送进被控端机器的应用日志/崩溃转储。
         """
-        name = self._ticket_cookie_name()
+        names = {self._ticket_cookie_name(), self._session_cookie_name()}
         kept = []
         for seg in (raw or "").split(";"):
             seg = seg.strip()
             if not seg:
                 continue
-            if seg.partition("=")[0].strip() == name:
+            if seg.partition("=")[0].strip() in names:
                 continue
             kept.append(seg)
         return "; ".join(kept)
@@ -1018,9 +1025,9 @@ class TunnelHandler(socketserver.BaseRequestHandler):
             if drop_ws and lk.startswith("sec-websocket-"):
                 continue
             if lk == "cookie":
-                v = self._strip_ticket_cookie(v)
+                v = self._strip_relay_cookies(v)
                 if not v:
-                    # 全是门禁票据 -> 整条头都不发，别给上游一个空 Cookie
+                    # 全是中继自己的凭证 -> 整条头都不发，别给上游一个空 Cookie
                     continue
             out[lk] = v
         return out
