@@ -27,13 +27,25 @@ DEFAULTS = {
     # 对外域名（只用于推导 site_origin，例如 example.com -> https://example.com）
     "relay_host": "",
     # 注册策略：open（开放）| invite（需邀请码）| closed（关闭）；其它值启动即退出
-    "registration": "open",
+    #
+    # 默认 **closed**（fail-closed）：裸 config.json（缺项）不能变成「任何人都能注册」。
+    # 想开放注册必须显式写 "open"，与 bootstrap_unbound 那套「显式 true 才生效」一致。
+    # 安装脚本写的就是 invite，升级时不会受影响；只有手写配置漏了这一项才会走到这里。
+    "registration": "closed",
     # 每个账号默认主机数
     "default_max_hosts": 3,
     # 是否必须有账号才能请求主机
-    "require_account": False,
+    #
+    # 默认 **True**（fail-closed）：False 时匿名 GET /api/v1/hosts 会返回全部在线主机、
+    # 未绑定设备也允许匿名撮合，等于把设备列表与撮合面开放给公网。
+    "require_account": True,
     # 首次部署引导：**必须显式写 true** 才生效（账号表为空时允许注册并接管无主设备）
+    # 还需要 config.bootstrap_token 与请求里的 bootstrapToken 一致，否则 403。
+    # 收紧原因：只看「账号表为空」时，谁先注册谁就接管全部无主设备（实测 adopted=1）。
     "bootstrap_unbound": False,
+    # 首次建号的一次性令牌；留空 = 禁止走 bootstrap 路径。
+    # 生成：python3 -c 'import secrets;print(secrets.token_urlsafe(32))'
+    "bootstrap_token": "",
     # 设备接入码有效期（分钟）
     "bind_code_ttl_minutes": 15,
     # 可信反代（只有这些来源的 X-Forwarded-For 才被采信）

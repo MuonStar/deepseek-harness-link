@@ -43,6 +43,8 @@ RUN_ALL = [
     "test_accounts_v2",
     "test_ui_ticket_api",
     "test_session_cookie",
+    "test_transport_hardening",
+    "test_registration_hardening",
 ]
 
 

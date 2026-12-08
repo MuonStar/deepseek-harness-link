@@ -113,6 +113,9 @@ ENCRYPTED_MAX_CHARS = 16384
 # 审计表保留天数（policy.audit_retention_days 的兜底值）
 _FALLBACK_AUDIT_RETENTION_DAYS = 90
 
+# 未绑定账号的设备保留天数（policy.unbound_host_retention_days 的兜底值）
+_FALLBACK_UNBOUND_RETENTION_DAYS = 7
+
 USERNAME_RE = r"^[a-z][a-z0-9_-]{2,31}$"
 # 保留名只有这一处定义：accounts.py 从这里导入，避免两边各写一份而漏项。
 RESERVED = {"admin", "root", "system", "test", "administrator", "support", "dsh"}
@@ -302,8 +305,14 @@ class Store:
 
     def register(self, username: str, label: str, platform: str,
                  dsh_port: int, ip: str = "", account_id: int = 0,
-                 max_hosts: int = 3) -> dict:
-        """首次注册返回 secret；用户名已存在则抛 ValueError。"""
+                 max_hosts: int = 3, max_unbound: int = 0) -> dict:
+        """首次注册返回 secret；用户名已存在则抛 ValueError。
+
+        `max_unbound` > 0 时限制「未绑定账号的主机」总数。设备注册端点不需要会话
+        （设备还没有账号），所以这个数字是匿名灌库的唯一闸门：端口池只有
+        TUNNEL_PORT_MAX - TUNNEL_PORT_MIN + 1 个位置，灌满之后**所有**新设备都注册
+        不了，且旧记录不会自己消失（没有账号可以触发配额淘汰）。
+        """
         username = username.lower().strip()
         if not valid_username(username):
             raise ValueError("invalid_username")
@@ -324,6 +333,13 @@ class Store:
                     (account_id,)).fetchone()["n"]
                 if used >= max_hosts:
                     raise ValueError("host_quota_exceeded")
+
+            # 未绑定主机的全局上限：防止匿名注册把端口池占满（审计发现）
+            if not account_id and max_unbound > 0:
+                pending = c.execute(
+                    "SELECT COUNT(*) n FROM hosts WHERE account_id=0").fetchone()["n"]
+                if pending >= max_unbound:
+                    raise ValueError("unbound_host_quota_exceeded")
 
             # 端口分配：uq_host_port 兜底，撞了换下一个端口重试（审计 P2-1）
             while True:
@@ -645,6 +661,33 @@ class Store:
             .strftime("%Y-%m-%dT%H:%M:%SZ")
         with self.tx() as c:
             c.execute("DELETE FROM requests WHERE expires_at < ?", (cutoff,))
+
+    def purge_stale_unbound_hosts(self, policy: dict | None = None) -> int:
+        """清理长期离线、且从未绑定账号的设备记录（sweep_loop 调用）。
+
+        为什么需要：设备注册不需要会话，匿名者可以一直灌 `account_id=0` 的行；
+        端口池只有 900 个位置，灌满之后所有新设备都注册不了，而且没有任何机制
+        会把它们清掉 —— 这是一条「低成本换永久不可用」的路径（审计发现）。
+
+        **只删未绑定的**：已绑定设备是用户的真实资产，即使用户很久不开机也不能替他删。
+        判定条件是「离线超过 N 天」而不是「创建超过 N 天」，避免误删刚部署还没连上的机器。
+        """
+        pol = self._pol(policy)
+        try:
+            days = int(pol.get("unbound_host_retention_days",
+                               _FALLBACK_UNBOUND_RETENTION_DAYS))
+        except (TypeError, ValueError):
+            days = _FALLBACK_UNBOUND_RETENTION_DAYS
+        days = max(0, days)
+        if days == 0:
+            return 0
+        cutoff = datetime.fromtimestamp(
+            time.time() - days * 86400, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with self.tx() as c:
+            cur = c.execute(
+                """DELETE FROM hosts WHERE account_id=0
+                   AND COALESCE(last_poll, created_at) < ?""", (cutoff,))
+            return int(cur.rowcount or 0)
 
     def purge_old_audit(self, policy: dict | None = None) -> int:
         """审计表按保留期清理（policy.audit_retention_days，默认 90 天）。"""

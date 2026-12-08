@@ -34,8 +34,21 @@ const RELAY_STORAGE_KEY = 'dsh-link.relayUrl'
 const LOCAL_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]', '::1'])
 
 function relayBase(): string {
-  const saved = localStorage.getItem(RELAY_STORAGE_KEY)
-  return (saved || linkConfig.relayUrl || '').replace(/\/+$/, '')
+  let saved = ''
+  try {
+    saved = localStorage.getItem(RELAY_STORAGE_KEY) || ''
+  } catch {
+    saved = ''
+  }
+  // 读取路径也必须规范化：写入走的是 normalizeRelay()，但 localStorage 是
+  // 同源可写的，任何同源脚本（含同源 iframe）都能塞一个 http:// 或别的域名进来。
+  // 不校验就等于把后续所有 Bearer 令牌与 DLS1 票据改投到那个地址。
+  const cleaned = saved ? normalizeRelay(saved) : ''
+  if (saved && !cleaned) {
+    // 存量脏值：清掉并回退默认，避免每次加载都带着一个非法地址
+    try { localStorage.removeItem(RELAY_STORAGE_KEY) } catch { /* 忽略 */ }
+  }
+  return cleaned || normalizeRelay(linkConfig.relayUrl) || ''
 }
 
 export function setRelayUrl(url: string): void {

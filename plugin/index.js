@@ -41,10 +41,59 @@ const STRIP_HEADERS = new Set([
 ])
 const LOGIN_PATH = '/__dsh-link/session'
 
+/**
+ * 帧与请求的硬上限（来自中继的输入一律按不可信处理）。
+ *
+ * 为什么需要：`http.request()` 对非法 method / path / header 名是**同步 throw**，
+ * 而转发是异步路径——同步 throw 会变成未处理的 Promise rejection，Node 默认
+ * `--unhandled-rejections=throw` 直接杀掉进程。插件跑在 DSH 主进程里，于是
+ * 一个畸形请求就等于把被控端整机打下线（本机实测 ERR_UNESCAPED_CHARACTERS）。
+ * 所以两道防线：入口先按语法白名单校验，出口再统一 catch。
+ */
+const HTTP_TOKEN_RE = /^[A-Z][A-Z0-9!#$%&'*+.^_`|~-]{0,31}$/
+/** origin-form：单个 / 开头，且只含可打印 ASCII（排除空格/控制符/CJK） */
+const ORIGIN_FORM_RE = /^\/[\x21-\x7e]*$/
+/** 单帧 / 单个转发请求体的默认上限；可被 config.maxBodyBytes 覆盖 */
+const DEFAULT_MAX_FRAME_BYTES = 16 * 1024 * 1024
+
+function isValidMethod(method) {
+  return typeof method === 'string' && HTTP_TOKEN_RE.test(method)
+}
+
+/**
+ * 校验转发路径。只接受 origin-form（以单个 / 开头，不含空白与控制符）。
+ * absolute-form（http://evil/x）、"@host"（会把 URL 解析成别的 authority）、
+ * 以及任何需要再编码的字符一律拒绝。
+ */
+function isValidForwardPath(p) {
+  if (typeof p !== 'string' || !p) return false
+  if (!ORIGIN_FORM_RE.test(p)) return false
+  if (p.startsWith('//')) return false
+  return true
+}
+
+/** header 名必须是合法 token */
+function isValidHeaderName(name) {
+  return typeof name === 'string' && /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)
+}
+
+/**
+ * header 值不能含任何控制字符。
+ *
+ * 注意不能只挡 CR/LF/NUL：Node 的校验器对 \\x01..\\x1f 同样抛 ERR_INVALID_CHAR，
+ * 只挡三个字符仍会把异常漏到 http.request 里（实测）。
+ */
+function isValidHeaderValue(value) {
+  if (typeof value !== 'string') return false
+  return !/[\x00-\x1f\x7f]/.test(value)
+}
+
 /** 隧道/中继的默认上限。全部可在 config 里改，部署者说了算。 */
 const DEFAULT_MAX_INFLIGHT = 32
 const DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024
 const DEFAULT_LOGIN_RATE_PER_MINUTE = 10
+/** 请求声明 bodyLen 后等 body 的容忍窗口（毫秒） */
+const DEFAULT_REQUEST_STALE_MS = 60000
 const DEFAULT_TUNNEL_RECONNECT_MAX_MS = 10000
 
 /**
@@ -67,7 +116,12 @@ class MiniWebSocket {
     this.req = null
     this.buffer = Buffer.alloc(0)
     this.fragments = []
+    this.fragmentBytes = 0
     this.fragmentOp = 0
+    // 帧上限：中继（或任何能伪造帧的一方）声明的长度直接决定要预读多少字节，
+    // 不设上限就等于把内存交给对端。默认 16MB，用 config.maxBodyBytes 覆盖。
+    this.maxFrameBytes = intInRange(options.maxFrameBytes, 1024, 512 * 1024 * 1024,
+      DEFAULT_MAX_FRAME_BYTES)
     this.open = false
     this.closed = false
     this.handshaking = false
@@ -147,6 +201,14 @@ class MiniWebSocket {
     req.end()
   }
 
+  /** 帧超限：直接断开，绝不"先收下来再说" */
+  _rejectFrame(reason) {
+    if (this.closed) return
+    this.emit('error', new Error('帧被拒绝: ' + reason))
+    try { this.socket?.destroy() } catch {}
+    this.onClose()
+  }
+
   onData(chunk) {
     this.buffer = Buffer.concat([this.buffer, chunk])
     for (;;) {
@@ -166,6 +228,12 @@ class MiniWebSocket {
         if (this.buffer.length < 10) return
         len = Number(this.buffer.readBigUInt64BE(2))
         offset = 10
+      }
+      // 长度校验必须在「继续读」之前：之前只有 buffer.length < offset + len 的
+      // 判断，对端声明 2^40 就会一直读到 OOM。
+      if (!Number.isFinite(len) || len < 0 || len > this.maxFrameBytes) {
+        this._rejectFrame('length ' + String(len) + ' > ' + this.maxFrameBytes)
+        return
       }
       const maskOffset = offset
       if (masked) offset += 4
@@ -190,14 +258,25 @@ class MiniWebSocket {
     if (opcode === 0x9) { this.sendFrame(0xa, payload); return }
     if (opcode === 0xa) { this.emit('pong', payload); return }
     if (opcode === 0x0) {
+      // 续帧：累计字节同样要封顶，否则可以发无数个小帧绕过单帧上限
+      this.fragmentBytes += payload.length
       this.fragments.push(payload)
     } else {
       this.fragments = [payload]
+      this.fragmentBytes = payload.length
       this.fragmentOp = opcode
+    }
+    if (this.fragmentBytes > this.maxFrameBytes) {
+      const total = this.fragmentBytes
+      this.fragments = []
+      this.fragmentBytes = 0
+      this._rejectFrame('fragments ' + total + ' > ' + this.maxFrameBytes)
+      return
     }
     if (!fin) return
     const full = Buffer.concat(this.fragments)
     this.fragments = []
+    this.fragmentBytes = 0
     if (this.fragmentOp === 0x1) this.emit('message', full.toString('utf8'))
     else if (this.fragmentOp === 0x2) this.emit('message', full)
   }
@@ -297,6 +376,7 @@ class TunnelClient {
     url, username, secret, password, getPort, log,
     allowedOrigins, maxInflight, maxBodyBytes, loginRatePerMinute,
     scryptConcurrency, reconnectMaxMs, heartbeatMs, heartbeatTimeoutMs,
+    requestStaleMs, maxFrameBytes,
   }) {
     this.url = url
     this.username = username
@@ -308,6 +388,13 @@ class TunnelClient {
     this.reqs = new Map()
     this.wsClients = new Map()
     this.logins = new Map()
+    // 在飞的本地 HTTP 请求（rid -> ClientRequest）：断线时要逐个 destroy，
+    // 否则 SSE / 长挂端点的 socket 会一直占着 FD，重连风暴下线性累积。
+    this.locals = new Map()
+    // 在飞的转发总数（含空 body 请求）：原来只数 reqs，bodyLen=0 的请求完全绕过上限。
+    this.inflightLocal = 0
+    // 一个请求从声明 bodyLen 到 body 收齐的容忍窗口；超过即回收（见 reapStaleRequests）
+    this.requestStaleMs = intInRange(requestStaleMs, 5000, 600000, DEFAULT_REQUEST_STALE_MS)
     this.stopped = false
     this.retry = 3000
     this.timer = null
@@ -318,6 +405,9 @@ class TunnelClient {
 
     this.maxInflight = intInRange(maxInflight, 1, 4096, DEFAULT_MAX_INFLIGHT)
     this.maxBodyBytes = intInRange(maxBodyBytes, 1024, 512 * 1024 * 1024, DEFAULT_MAX_BODY_BYTES)
+    // 单帧上限跟随 body 上限：帧不可能比它承载的请求体更大，多给 1MB 余量给帧头与分片。
+    this.maxFrameBytes = intInRange(maxFrameBytes, 1024, 512 * 1024 * 1024,
+      Math.max(DEFAULT_MAX_FRAME_BYTES, this.maxBodyBytes + 1024 * 1024))
     this.loginRatePerMinute = intInRange(loginRatePerMinute, 0, 100000, DEFAULT_LOGIN_RATE_PER_MINUTE)
     this.reconnectMaxMs = intInRange(reconnectMaxMs, 1000, 10 * 60 * 1000, DEFAULT_TUNNEL_RECONNECT_MAX_MS)
     this.heartbeatMs = intInRange(heartbeatMs, 1000, 10 * 60 * 1000, DEFAULT_TUNNEL_HEARTBEAT_MS)
@@ -351,6 +441,11 @@ class TunnelClient {
     for (const c of this.wsClients.values()) c.close()
     this.wsClients.clear()
     this.reqs.clear()
+    // 在飞的本地请求同样要销毁：它们不属于任何 wsClient，原来这里完全漏掉。
+    for (const req of this.locals.values()) {
+      try { req.destroy() } catch {}
+    }
+    this.locals.clear()
   }
 
   connect() {
@@ -359,6 +454,7 @@ class TunnelClient {
     if (this.ws && !this.ws.closed) return
     if (this.timer) { clearTimeout(this.timer); this.timer = null }
     const ws = new MiniWebSocket(this.url, {
+      maxFrameBytes: this.maxFrameBytes,
       headers: {
         'X-Host': this.username,
         Authorization: 'Bearer ' + this.username + '.' + this.secret,
@@ -417,6 +513,7 @@ class TunnelClient {
     this.lastPongAt = Date.now()
     this.hbTimer = setInterval(() => {
       if (this.stopped || this.ws !== ws || ws.closed) return
+      this.reapStaleRequests(ws)
       ws.sendFrame(0x9, Buffer.from('dsh-link-hb'))
       if (!this.sawPong) return
       const idle = Date.now() - this.lastPongAt
@@ -425,6 +522,27 @@ class TunnelClient {
       try { ws.close() } catch {}
     }, this.heartbeatMs)
     if (typeof this.hbTimer.unref === 'function') this.hbTimer.unref()
+  }
+
+  /**
+   * 清理「声明了 bodyLen 却始终不发 body」的请求。
+   *
+   * 没有这一步时，对端发 maxInflight 个 bodyLen=16MB 的帧头就能把槽位永久焊死，
+   * 之后隧道对所有请求回 429（实测 6 秒后依然占满）。按心跳节拍回收即可。
+   */
+  reapStaleRequests(ws) {
+    if (this.reqs.size === 0) return
+    const now = Date.now()
+    const stale = []
+    for (const [id, st] of this.reqs) {
+      if (st && now - Number(st.at || 0) > this.requestStaleMs) stale.push(id)
+    }
+    for (const id of stale) {
+      this.reqs.delete(id)
+      this.log('回收超时未完成的请求 ' + id)
+      this.sendJson(ws, { t: 'res-start', id, status: 408, headers: [] })
+      this.sendJson(ws, { t: 'res-end', id, error: 'body_timeout' })
+    }
   }
 
   stopHeartbeat() {
@@ -494,7 +612,7 @@ class TunnelClient {
       this.sendJson(ws, { t: 'res-end', id: tag, error: 'body_too_large' })
       return
     }
-    if (st.len >= st.bodyLen) this.doHttp(ws, tag, st)
+    if (st.len >= st.bodyLen) this.startHttp(ws, tag, st)
   }
 
   /**
@@ -515,19 +633,58 @@ class TunnelClient {
       this.sendJson(ws, { t: 'res-end', id, error: 'bad_body_len' })
       return
     }
-    if (this.reqs.size >= this.maxInflight) {
+    // 上限必须同时数 reqs（等 body 的）与 inflightLocal（已在转发的）。
+    // 只数 reqs 时，bodyLen=0 的请求走完 onReq 就从 reqs 里删掉了，
+    // 于是可以无限并发拉起本地连接（实测 500 个 GET 起 232 条并发 socket）。
+    if (this.reqs.size + this.inflightLocal >= this.maxInflight) {
       this.log('拒绝请求 ' + id + '：在飞请求已达上限 ' + this.maxInflight)
       this.sendJson(ws, { t: 'res-start', id, status: 429, headers: [] })
       this.sendJson(ws, { t: 'res-end', id, error: 'too_many_inflight' })
       return
     }
-    const st = { msg, chunks: [], len: 0, bodyLen: rawLen }
+    const st = { msg, chunks: [], len: 0, bodyLen: rawLen, at: Date.now() }
     this.reqs.set(id, st)
-    if (!rawLen) this.doHttp(ws, id, st)
+    if (!rawLen) this.startHttp(ws, id, st)
+  }
+
+  /**
+   * 启动一次转发，并把**所有**失败路径都收进 res-end。
+   *
+   * 绝不能写成裸 `this.doHttp(...)`：doHttp 是 async，而 http.request() 对非法
+   * method/path/header 是同步 throw —— 那会变成未处理的 Promise rejection，
+   * Node 默认 --unhandled-rejections=throw 直接 exit(1)，被控端 DSH 整个进程消失。
+   */
+  startHttp(ws, rid, st) {
+    this.inflightLocal += 1
+    Promise.resolve()
+      .then(() => this.doHttp(ws, rid, st))
+      .catch((e) => {
+        this.log('转发失败 ' + rid + ': ' + (e && e.message ? e.message : e))
+        this.sendJson(ws, { t: 'res-start', id: rid, status: 400, headers: [] })
+        this.sendJson(ws, { t: 'res-end', id: rid, error: 'bad_request' })
+      })
+      .finally(() => {
+        this.inflightLocal = Math.max(0, this.inflightLocal - 1)
+      })
   }
 
   async doHttp(ws, rid, st) {
     this.reqs.delete(rid)
+    const msg = st.msg || {}
+    // 入口白名单校验：把「会让 http.request 抛错」的输入挡在这里，
+    // 而不是等它抛出来炸掉进程。格式细节见文件头 isValid* 的注释。
+    if (!isValidMethod(msg.method)) {
+      this.log('拒绝请求 ' + rid + '：method 非法 (' + String(msg.method) + ')')
+      this.sendJson(ws, { t: 'res-start', id: rid, status: 400, headers: [] })
+      this.sendJson(ws, { t: 'res-end', id: rid, error: 'bad_method' })
+      return
+    }
+    if (!isValidForwardPath(msg.path)) {
+      this.log('拒绝请求 ' + rid + '：path 非法 (' + String(msg.path).slice(0, 80) + ')')
+      this.sendJson(ws, { t: 'res-start', id: rid, status: 400, headers: [] })
+      this.sendJson(ws, { t: 'res-end', id: rid, error: 'bad_path' })
+      return
+    }
     const pathOnly = String(st.msg.path).split('?', 1)[0]
     if (st.msg.method === 'GET' && pathOnly === '/__dsh-link/connect') {
       this.handleConnect(ws, rid, st)
@@ -543,23 +700,38 @@ class TunnelClient {
       return
     }
     const origin = 'http://127.0.0.1:' + port
-    const headers = {}
     const srcHeaders = st.msg.headers || {}
+    // 以小写名归一化后再下发：大小写变体（Cookie / cookie）会让 Node 发出两条
+    // 同名头，下游解析歧义；非法名/值下面直接丢弃（它们也会让 http.request 抛错）。
+    const headers = {}
     for (const [k, v] of Object.entries(srcHeaders)) {
-      const lk = String(k).toLowerCase()
+      const name = String(k)
+      const lk = name.toLowerCase()
       if (HTTP_HOP.has(lk)) continue
       // 身份类/来源类头一律不往下游透传：DSH 的中间件可能信任它们。
       if (STRIP_HEADERS.has(lk)) continue
       if (lk.startsWith('x-forwarded-')) continue
       if (lk === 'origin') {
         // 原始 Origin 留档给审计，本地请求用本机 origin 收口
-        headers['x-dsh-link-origin'] = String(v)
+        if (isValidHeaderValue(String(v))) headers['x-dsh-link-origin'] = String(v)
         continue
       }
       if (lk === 'referer') continue
       if (lk === 'host') continue
       if (lk === 'content-length') continue
-      headers[k] = v
+      if (!isValidHeaderName(name)) {
+        this.log('丢弃非法请求头名: ' + name.slice(0, 40))
+        continue
+      }
+      if (!isValidHeaderValue(String(v))) {
+        this.log('丢弃含控制字符的请求头: ' + name.slice(0, 40))
+        continue
+      }
+      if (lk === 'cookie' && headers.cookie !== undefined) {
+        headers.cookie = headers.cookie + '; ' + String(v)
+        continue
+      }
+      headers[name] = String(v)
     }
     headers.origin = origin
     headers.host = '127.0.0.1:' + port
@@ -587,6 +759,10 @@ class TunnelClient {
       this.sendJson(ws, { t: 'res-start', id: rid, status: 502, headers: [] })
       this.sendJson(ws, { t: 'res-end', id: rid, error: e.message })
     })
+
+    this.locals.set(rid, req)
+    const release = () => { this.locals.delete(rid) }
+    req.on('close', release)
     req.end(body)
   }
 
@@ -751,6 +927,14 @@ class TunnelClient {
 
   async openLocalWs(ws, msg) {
     const sid = msg.sid
+    // 路径同样要过白名单：字符串拼 URL 时，以 '@' 开头的 path 会被解析成
+    // userinfo + authority（'ws://127.0.0.1:3080' + '@evil.com/x' -> host=evil.com），
+    // 于是本机 WS 客户端连到攻击者指定的主机，还会把中继下发的 Cookie 一起带过去。
+    if (!isValidForwardPath(msg.path)) {
+      this.log('拒绝 ws-open ' + sid + '：path 非法 (' + String(msg.path).slice(0, 80) + ')')
+      this.sendJson(ws, { t: 'ws-open-err', sid, status: 400 })
+      return
+    }
     const port = await this.port()
     if (!port) {
       this.sendJson(ws, { t: 'ws-open-err', sid, status: 502 })
@@ -759,8 +943,21 @@ class TunnelClient {
     const headers = { Origin: 'http://127.0.0.1:' + port }
     const incoming = msg.headers || {}
     const cookie = incoming.cookie || incoming.Cookie
-    if (cookie) headers.Cookie = cookie
-    const client = new MiniWebSocket('ws://127.0.0.1:' + port + msg.path, { headers })
+    // 摘掉中继自己的两条凭证（与 relay/tunnel.py 的 _strip_relay_cookies 对齐），
+    // 业务 Cookie 原样保留：WS 这条路径原来完全不校验、不过滤，等于绕过 HTTP 侧的收口。
+    if (typeof cookie === 'string' && cookie && isValidHeaderValue(cookie)) {
+      const relayOwn = new Set(['dsh-link-session', 'dsh-link-ui'])
+      const kept = cookie.split(';').map((s) => s.trim()).filter((s) => {
+        if (!s) return false
+        const name = s.split('=', 1)[0].trim()
+        return !relayOwn.has(name)
+      })
+      if (kept.length) headers.Cookie = kept.join('; ')
+    }
+    const client = new MiniWebSocket('ws://127.0.0.1:' + port + msg.path, {
+      headers,
+      maxFrameBytes: this.maxFrameBytes,
+    })
     let opened = false
     client.on('open', () => {
       opened = true
@@ -1066,6 +1263,8 @@ const DEFAULT_CONFIG = {
   tunnelReconnectMaxMs: DEFAULT_TUNNEL_RECONNECT_MAX_MS,
   tunnelHeartbeatMs: DEFAULT_TUNNEL_HEARTBEAT_MS,               // 隧道 ping 间隔
   tunnelHeartbeatTimeoutMs: DEFAULT_TUNNEL_HEARTBEAT_TIMEOUT_MS, // 多久没 pong 判定断线
+  requestStaleMs: DEFAULT_REQUEST_STALE_MS,           // 声明 bodyLen 后等 body 的窗口
+  maxFrameBytes: DEFAULT_MAX_FRAME_BYTES,             // 单帧上限（0/非法值回退默认）
 
   // ---- 口令来源 ----
   // ''/'auto'   = 自动判断（settings.json 优先，其次插件配置）
@@ -1218,6 +1417,8 @@ function apply(ctx, userConfig) {
         reconnectMaxMs: config.tunnelReconnectMaxMs,
         heartbeatMs: config.tunnelHeartbeatMs,
         heartbeatTimeoutMs: config.tunnelHeartbeatTimeoutMs,
+        requestStaleMs: config.requestStaleMs,
+        maxFrameBytes: config.maxFrameBytes,
       })
       tunnel.start()
       log('隧道启动：' + tunnel.url)

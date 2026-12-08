@@ -1,5 +1,6 @@
 """HTTP API v0.3：注册、轮询、请求、应答、UI 票据。"""
 
+import hmac
 import inspect
 import json
 import math
@@ -742,6 +743,23 @@ class RelayHandler(BaseHTTPRequestHandler):
             raise PermissionError("invalid_invite")
         return acc
 
+    def _bootstrap_token_ok(self, presented) -> bool:
+        """校验首次建号的一次性令牌（config.bootstrap_token）。
+
+        用 compare_digest 比较，避免按字节提前返回带来的时序差；
+        未配置令牌时一律拒绝（fail-closed），不会退化成「谁先到谁赢」。
+        """
+        expected = str(self.cfg.get("bootstrap_token") or "").strip()
+        if not expected:
+            return False
+        given = str(presented or "").strip()
+        if not given:
+            return False
+        try:
+            return hmac.compare_digest(expected, given)
+        except (TypeError, ValueError):
+            return False
+
     def _account_register(self, ip: str) -> None:
         """注册账号；注册模式必须是白名单里的精确值。"""
         if not self.register_limit.allow(ip):
@@ -771,9 +789,21 @@ class RelayHandler(BaseHTTPRequestHandler):
             self._send(400, {"ok": False, "error": "weak_password", "hint": why})
             return
 
-        # 首次部署引导：必须显式写 bootstrap_unbound=true，且账号表为空
+        # 首次部署引导：必须显式写 bootstrap_unbound=true、账号表为空，**并且**
+        # 带上运维在服务器上现生成的 bootstrap_token。
+        #
+        # 为什么还要令牌：旧实现只看「账号表为空」，于是从那台机器装好到运营者点下
+        # 「注册」之间的任意时刻，任何先注册的人都会通过 assign_unbound_hosts 接管
+        # 所有 account_id=0 的设备（实测：攻击者抢注 → adopted=1）。有了令牌，这个
+        # 窗口只对拿着服务器终端的人开放。
         bootstrap = self._flag("bootstrap_unbound", False) and \
             self.accounts.count_accounts() == 0
+        if bootstrap:
+            if not self._bootstrap_token_ok(body.get("bootstrapToken")):
+                self.store.audit("bootstrap_denied", username, ip, "bad_token")
+                self._send(403, {"ok": False, "error": "bootstrap_token_required",
+                                 "hint": "首次建号需要在服务器上生成一次性令牌"})
+                return
         if mode == "closed" and not bootstrap:
             self._send(403, {"ok": False, "error": "registration_closed"})
             return
@@ -922,7 +952,8 @@ class RelayHandler(BaseHTTPRequestHandler):
                 dsh_port=dsh_port,
                 ip=ip,
                 account_id=account_id,
-                max_hosts=max_hosts)
+                max_hosts=max_hosts,
+                max_unbound=int(self._p("max_unbound_hosts", 200) or 0))
         except sqlite3.IntegrityError:
             self.store.audit("register_fail", username, ip, "username_taken")
             self._send(409, {"ok": False, "error": "username_taken"})
@@ -930,8 +961,14 @@ class RelayHandler(BaseHTTPRequestHandler):
         except ValueError as e:
             err = str(e)
             self.store.audit("register_fail", username, ip, err)
-            self._send(409 if err == "username_taken" else 400,
-                       {"ok": False, "error": err})
+            status = 409 if err == "username_taken" else 400
+            # 未绑定主机配额满：这是服务端容量问题，不是请求格式问题
+            if err == "unbound_host_quota_exceeded":
+                status = 503
+                self._send(status, {"ok": False, "error": err,
+                                   "hint": "中继上等待绑定的设备过多，请稍后再试或联系管理员"})
+                return
+            self._send(status, {"ok": False, "error": err})
             return
         self.store.audit("register", username, ip)
         self._send(200, {"ok": True, **result})
@@ -1254,6 +1291,10 @@ def sweep_loop(store: Store, interval: int = 15, accounts=None, policy: dict | N
             pass
         try:
             store.purge_expired()
+        except Exception:
+            pass
+        try:
+            store.purge_stale_unbound_hosts(pol)
         except Exception:
             pass
         if accounts is not None:

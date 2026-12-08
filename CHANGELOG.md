@@ -1,5 +1,207 @@
 # 变更记录
 
+## v0.5.3-dev · 2026-12-08（文档更正：session_cookie_path 不是同源隔离）
+
+### 更正
+
+上一版文档（我自己写的，也写进了 v0.5.0 的 CHANGELOG）有一句**错误的建议**：
+
+> 如果只是自用、又不想改 Caddy，子路径 + `"session_cookie_path": "/dsh-relay"`
+> 是更省事的那条路（`Path` 收窄后浏览器根本不把会话 Cookie 发给 `/ui`）。
+
+`Path` 只决定浏览器把 Cookie **发给哪些路径**，而横向接管的请求打的是
+`/dsh-relay/api/v1/ui/ticket?host=...` —— **正好落在收窄后的前缀里**，Cookie 照发。
+按 RFC 6265 §5.1.4 的匹配规则实测：
+
+```
+配置 session_cookie_path = "/dsh-relay"
+  blocked  /ui/my-laptop/                          ← 挡住的是这个
+  blocked  /ui/my-laptop/api/session/uploadFileBinary
+  SENT     /dsh-relay/api/v1/ui/ticket?host=other  ← ★ 横向接管走的就是这条
+  SENT     /dsh-relay/api/v1/device/code           ← ★ 给自己签接入码
+```
+
+而且「不把 Cookie 泄给被控端」这件事，隧道层的 `_strip_relay_cookies` 早在转发前就做了，
+**不依赖这项配置**。所以收窄 `Path` 的实际收益只有一条：减少 Cookie 出现在中继日志与
+同站其它服务请求里的机会。
+
+### 影响
+
+- README 中文/英文两份的「部署形态」一节与 `policy` 表都已更正，并补了实测对照。
+- 没有代码改动：错的只是文档描述，`session_cookie_path` 本身的行为与实现一致。
+
+### 顺带记录：自用部署的风险模型
+
+单账号自用时，「同源 iframe 可横向接管」这条的触发条件不成立（没有第二个账号/设备可横向），
+不做 origin 隔离是可接受的取舍。真正需要盯的是：
+
+1. **中继服务器被拿下 = 被控机器被拿下**。中继是 TLS 终点，手里有 `dsh-auth` Cookie 的
+   明文值（`rewrite_cookie` 只改 Path、值原样保留），重放即可登录，**不需要连接密码**。
+   连接密码保护的是 DLS1 密文，保护不了这个。只能靠运维（补丁、密钥登录、
+   `harden-relay.sh`、定期 `revoke-all`、必要时重启 DSH 让 token 轮换）。
+2. **`unbound_host_retention_days`（默认 7）会删掉长期没上线的未绑定设备记录**。
+   建了记录但没绑账号的机器，出差一周回来记录就没了（插件会自愈重新注册，但绑定关系丢失）。
+   装好之后第一件事就是把设备绑到账号上。
+
+---
+
+## v0.5.2-dev · 2026-12-08（设备注册闸门与首次引导令牌）
+
+### 背景
+
+上一版把「账号注册」默认收成了 `closed`，但**设备注册是另一条独立的路**：
+`POST /api/v1/register` 不需要会话（设备此时还没有账号）。实测按
+`closed + require_account=true` 部署时，匿名者依然能注册设备：
+
+```
+匿名设备注册 -> 200
+第二台       -> 200
+匿名列主机   -> 401 login_required   ← 读不到，但写进去了
+```
+
+这些 `account_id=0` 的行拿不到任何权限（`/hosts` 401、`/request` 403
+`host_not_bound`、`/ui/ticket` 404），所以**不是越权**。问题是它们**永久占位**：
+
+- 端口池 `18100..18999` 只有 **900** 个位置，灌到第 901 台抛 `no_free_port`；
+- `hosts` 表**没有回收机制**（`sweep_loop` 只清 requests/sessions/invites/audit/cooldowns）；
+- 限流是 `register_rate_per_ip=10/小时`，单 IP 一天 240 台、**4 天就能灌满**；
+- 灌满之后**所有**新设备都注册不了，且没有自愈路径。
+
+同时实测到首次引导的接管窗口：`bootstrap_unbound=true` 且账号表为空时，
+`assign_unbound_hosts` 按 `created_at` 把**所有**无主设备划给第一个注册的账号。
+攻击者抢在运营者建号之前注册 → `adoptedHosts=1`，运营者的机器归属直接易主。
+
+### 改动
+
+**1. 未绑定主机配额（`policy.max_unbound_hosts`，默认 200）**
+
+`Store.register()` 新增 `max_unbound` 参数，在同一个 `BEGIN IMMEDIATE` 事务里数
+`account_id=0` 的行数，超限抛 `unbound_host_quota_exceeded`；API 把它映射成 **503**
+（容量问题，不是请求格式问题）并回 `hint`。已登录账号注册设备走的是账号配额，不受影响。
+
+**2. 无主设备回收（`policy.unbound_host_retention_days`，默认 7）**
+
+新增 `Store.purge_stale_unbound_hosts()`，挂在 `sweep_loop` 上。判定条件是
+「离线超过 N 天」而不是「创建超过 N 天」，避免误删刚部署还没连上的机器。
+**只删 `account_id=0`**：已绑定设备是用户的真实资产，即使用户很久不开机也不能替他删。
+设 0 关闭清理。
+
+**3. 首次引导需要一次性令牌（`config.bootstrap_token`）**
+
+`bootstrap_unbound=true` 现在必须同时满足：账号表为空 **且** 请求体里的
+`bootstrapToken` 与配置里的 `bootstrap_token` 一致（`hmac.compare_digest` 比较）。
+未配置 `bootstrap_token` 时一律拒绝（fail-closed），不会退化成「谁先到谁赢」。
+
+**4. 新增 `ops/server/create-account.sh`**
+
+最干净的首次建号方式：在服务器上本地建（不经网络，没有窗口）。
+校验口令强度 → `Accounts.create_account` → `assign_unbound_hosts`，全部复用与 API
+同一份实现。口令从终端读，不走 argv（argv 对同机其他用户可见）。
+
+### 验证
+
+- 新增 `test/test_registration_hardening.py`（7 项）：配额 503 且不落库、
+  已登录账号不受限、回收只删未绑定、关闭开关、bootstrap 无令牌/错令牌/对令牌、
+  未配置令牌时拒绝、policy 默认值。
+- `python _runone.py all` → **15 个套件全通过**。
+- `create-account.sh` 内嵌 Python 段已用真实库跑过：弱口令被拒、好口令建号成功、重复建号失败。
+
+---
+
+## v0.5.1-dev · 2026-12-08（安全审计修复：边界输入 / 帧上限 / fail-closed 默认值）
+
+### 现象
+
+一次完整的安全性复审（relay + plugin + remote-web 三端全读 + 本机实测）发现四类问题，
+其中最严重的一条**一个请求就能让被控端 DSH 进程消失**。
+
+### 根因与修复
+
+**1. [High] 畸形转发输入让被控端进程直接退出（已实测）**
+
+`plugin/index.js` 里 `this.doHttp(...)` 是 async 调用且不 await / 不 catch，而
+`http.request()` 对非法 method / path / header 名是**同步 throw**。同步异常在 async 函数里
+变成未处理的 Promise rejection，Node 默认 `--unhandled-rejections=throw` 直接 `exit(1)`。
+插件跑在 DSH 主进程内 ⇒ **整机 DSH 掉线，需人工重启**。
+
+本机实测（Node v24.15.0）：
+```
+path:'/a b'             -> ERR_UNESCAPED_CHARACTERS
+method:'GE\tT'          -> ERR_INVALID_HTTP_TOKEN
+headers:{'x(y':'v'}     -> ERR_INVALID_HTTP_TOKEN
+headers:{'x-a':'v\x01'} -> ERR_INVALID_CHAR
+```
+
+投递通道是 `/ui/<host>/`：中继的 `_read_headers` 只做 `lower()`、`_fwd` 只走黑名单，
+脏头会被原样送进插件。
+
+修复（两道防线，都在 `plugin/index.js`）：
+- 新增 `isValidMethod` / `isValidForwardPath` / `isValidHeaderName` / `isValidHeaderValue`，
+  在 `doHttp` 入口按 RFC 7230 白名单校验，非法一律 400（`bad_method` / `bad_path`）；
+- 新增 `startHttp()` 包装：所有转发都通过它启动，`.catch()` 统一回 `res-end`，
+  任何漏网的同步异常都不会再炸进程；
+- 请求头改为**小写归一化**下发，非法名/值直接丢弃，重复 `Cookie`/cookie 合并成一条。
+
+**2. [High] 帧长度无上限 → 对端可让中继/插件 OOM**
+
+`relay/relay/tunnel.py` 的 `FrameReader._fill()` 会一直读到够为止，而长度来自对端：
+一个声明 `2^40` 的帧头就等于把内存交给对方。插件侧 `MiniWebSocket.onData` 同款。
+
+修复：两端都加 `maxFrameBytes`（默认 16MB，跟 `ui.max_body_bytes` 走），
+超限在**进入读取循环之前**就 `ConnectionError`；分片累计字节同样封顶
+（否则可以发无数个小帧绕过单帧上限）。
+
+**3. [Medium] 中继的请求头与 WS 回显缺少语法校验**
+
+- `_read_headers`：头名按 `_HEADER_NAME_RE`（RFC 7230 token）校验，非法名丢这一条；
+  头值剔除控制字符。`_CTL_RE` 从 `[\r\n\x00]` 扩到 `[\x00-\x1f\x7f]` ——
+  只挡三个字符时，`\x01` 仍然会把异常漏给下游（实测）。
+- WS 握手回显 `Sec-WebSocket-Protocol` 原来是裸拼字符串（其余响应头都过 `head_bytes`），
+  属 CRLF 注入面，现在统一过滤。
+
+**4. [Medium] 出厂默认值 fail-open**
+
+`relay/relay/main.py` 的 `DEFAULTS` 里 `registration: "open"` + `require_account: False`：
+裸 `config.json`（缺项）会变成"任何人可注册 + 匿名可枚举全部在线主机"。
+改成 `"closed"` + `True`，与 `bootstrap_unbound` 那套"显式 true 才生效"一致。
+安装脚本写的就是 `invite` + `True`，升级不受影响。
+
+**5. [Medium] 远控端 `relayBase()` 读取路径未规范化**
+
+`remote-web/src/services/link/connect.ts` 写入走 `normalizeRelay()`，读取却直接
+`replace(/\/+$/, '')`。localStorage 同源可写，任何同源脚本（含同源 iframe）塞一个
+`http://…` 进来，后续所有 Bearer 令牌与 DLS1 票据就改投明文地址。现在读取也过
+`normalizeRelay()`，非法值清掉并回退默认。
+
+**6. 顺带加固**
+
+- `openLocalWs` 的 path 同样过白名单：字符串拼 URL 时 `@evil.com/x` 会被解析成
+  userinfo+authority，本机 WS 连到别的 host 并带上中继给的 Cookie（实测）。
+- WS 路径的 Cookie 现在只摘中继自己的两条凭证，业务 Cookie 原样保留
+  （原来整串不校验直接透传，绕过 HTTP 侧的收口）。
+- 空 body 请求现在也计入 `maxInflight`（原来只数 `reqs`，`bodyLen=0` 完全绕过）。
+- "只声明 bodyLen 不发 body"的槽位有了回收：`reapStaleRequests()` 挂在心跳节拍上
+  （原来 32 个这样的帧就能把隧道焊死）。
+- 在飞的本地请求登记进 `locals`，`closeAll()` 逐个 `destroy()`（原来完全不跟踪）。
+
+### 验证
+
+- 新增 `plugin/test-hardening.mjs`（8 组）：12 种畸形 method/path、脏头丢弃、
+  Cookie 合并、超长帧、分片超限、槽位回收、空 body 并发上限、ws-open 非法 path。
+- 新增 `test/test_transport_hardening.py`（10 项）：三种帧长度形态、`2^40` 声明帧、
+  刚好越界帧、缓冲增长、非法头名、头值控制字符、431、`head_bytes` 回归。
+- `python _runone.py all` → **14 个套件全通过**（新增套件已挂进 `RUN_ALL`）。
+- `node test/tunnel/run.mjs` → 全部通过（26 项，含枚举 oracle、票据、上传、SSE、WS）。
+- `node plugin/test-*.mjs` 五个老套件全通过；`remote-web` 的 `tsc` 通过。
+
+### 未修（需要架构改动，已记录在审计结论里）
+
+`/remote/` 与 `/ui/<host>/` 同源、iframe 默认不开 sandbox，理论上被控端页面脚本可横向
+操作同账号的其他设备。根治要把 `/ui` 挪到独立 origin；sandbox 属性做不到（会让 DSH
+前端白屏，取舍已写在 `DshFrame.tsx` 头部注释里）。
+
+---
+
 ## v0.5.0-dev · 2026-12-08（远控端登录页与用户专属页拆分，刷新不再重输密码）+ relay 0.4.0
 
 ### 现象
@@ -66,8 +268,11 @@
 ### 部署注意
 - **relay 必须先升级**；旧 relay 不下发 Cookie，刷新后仍会掉登录（其余功能不受影响）。
 - 不改 `config.json` 也能跑（`session_cookie_name` / `session_cookie_path` 都有默认值）；
-  **建议在 `policy` 段加一行 `"session_cookie_path": "/dsh-relay"`**（换成你自己的挂载前缀），
+  可以在 `policy` 段加 `"session_cookie_path": "/dsh-relay"`（换成你自己的挂载前缀），
   把会话 Cookie 限制在 relay 自己的路径下。
+  > ⚠️ **v0.5.3 更正**：本条最初被写成「这样浏览器根本不把会话 Cookie 发给 `/ui`」，
+  > 并暗示它可替代同源隔离——**这是错的**。`Path` 只决定 Cookie 发给哪些路径，
+  > 而越界请求打的是 `/dsh-relay/api/v1/*`，正好落在收窄后的前缀里。详见 v0.5.3 条目。
 - 页面与 relay 必须同站点（`SameSite=Lax` + 页面 CSP 的 `connect-src 'self'` 本来就要求同源），
   跨站部署时刷新会掉登录。
 - **独立域名部署远控端要补 CORS**：远控端现在所有请求都带 `credentials: 'include'`，

@@ -47,6 +47,15 @@ DEFAULT_POLICY = {
     "cooldown_steps_seconds": [60, 300, 900, 3600],
     "cooldown_threshold": 5,
 
+    # ---- 设备注册 ----
+    # 未绑定账号的设备总数上限。设备注册端点不需要会话（设备还没有账号），
+    # 所以这是匿名灌库的唯一闸门；端口池只有 900 个位置（18100..18999），
+    # 灌满之后所有新设备都注册不了。0 = 不限制（不建议）。
+    "max_unbound_hosts": 200,
+    # 未绑定设备保留天数：超过这么久没上线就清掉（只清未绑定的，已绑定设备永不自动删）。
+    # 0 = 不清理。
+    "unbound_host_retention_days": 7,
+
     # ---- 数据保留 ----
     "audit_retention_days": 90,      # 审计表保留天数；超期由 sweep 清理
 }
@@ -84,6 +93,8 @@ def normalize(policy: dict | None) -> dict:
     _int("poll_per_ip_per_minute", 1, 1000000)
     _int("cooldown_threshold", 1, 1000)
     _int("audit_retention_days", 1, 3650)
+    _int("max_unbound_hosts", 0, 100000)
+    _int("unbound_host_retention_days", 0, 3650)
 
     for key in ("require_mixed_chars", "session_bind_user_agent",
                 "ui_require_session", "forward_authorization"):

@@ -100,6 +100,11 @@ DEFAULT_UI_LIMITS = {
     "deny_log_throttle_seconds": 60,
 }
 
+# 单帧上限：中继与插件之间只有 JSON 控制帧和小块 body 分片，16MB 足够宽裕。
+# 没有这条时，对端声明一个超长帧就能让 _fill() 一直往内存里堆（审计发现）。
+# 与 ui.max_body_bytes 解耦：后者是"转发的请求体"，这里是"单帧"，前者可以更大。
+MAX_FRAME_BYTES = 16 * 1024 * 1024
+
 DETACHED = weakref.WeakSet()      # 已交接给后台线程、不能被 shutdown_request 关闭的 socket
 DETACH_LOCK = threading.Lock()
 TUNNELS = {}
@@ -113,8 +118,12 @@ TICKET_ENV = "DSH_RELAY_TICKET_SECRET"
 
 # 主机名白名单：主机名会进 Set-Cookie 的 Path 与 Location，必须先卡死字符集
 HOST_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-_CTL_RE = re.compile(r"[\r\n\x00]")
+# 头里的控制字符一律剔除。原来只挡 CR/LF/NUL，但被控端插件的 http.request()
+# 对 \x01..\x1f 同样抛 ERR_INVALID_CHAR —— 只挡三个字符仍会把异常漏给下游。
+_CTL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+# RFC 7230 token（头名）。比 _TOKEN_RE 宽（含 !#$%&'*+^|~ 等），但不含冒号/空格/控制符。
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 NOT_FOUND_BODY = b"not found"
 
 
@@ -188,16 +197,33 @@ def _as_int(value, default, lo, hi):
 
 
 class FrameReader:
-    def __init__(self, sock):
+    """最小 WebSocket 帧读取器。
+
+    **帧长度必须设上限**：长度字段来自对端，_fill() 会一直读到够为止，
+    所以一个声明 2^40 的帧头就等于把中继内存交给对方（审计发现）。
+    """
+
+    def __init__(self, sock, max_frame_bytes=None):
         self.sock = sock
         self.buf = b""
+        try:
+            self.max_frame = int(max_frame_bytes or MAX_FRAME_BYTES)
+        except (TypeError, ValueError):
+            self.max_frame = MAX_FRAME_BYTES
+        if self.max_frame < 1024:
+            self.max_frame = MAX_FRAME_BYTES
 
     def _fill(self, n):
+        if n > self.max_frame + 64:
+            # 连"要读多少"都超限，直接断，不进循环
+            raise ConnectionError("frame too large")
         while len(self.buf) < n:
             chunk = self.sock.recv(65536)
             if not chunk:
                 raise ConnectionError("eof")
             self.buf += chunk
+            if len(self.buf) > self.max_frame + 64:
+                raise ConnectionError("frame too large")
 
     def read(self):
         self._fill(2)
@@ -214,6 +240,8 @@ class FrameReader:
             self._fill(10)
             ln = struct.unpack(">Q", self.buf[2:10])[0]
             off = 10
+        if ln > self.max_frame:
+            raise ConnectionError("frame too large (%d > %d)" % (ln, self.max_frame))
         if masked:
             self._fill(off + 4)
             mask = self.buf[off:off + 4]
@@ -227,9 +255,9 @@ class FrameReader:
 
 
 class WSConn:
-    def __init__(self, sock):
+    def __init__(self, sock, max_frame_bytes=None):
         self.sock = sock
-        self.rd = FrameReader(sock)
+        self.rd = FrameReader(sock, max_frame_bytes)
         self.lock = threading.Lock()
         self.closed = False
 
@@ -289,7 +317,10 @@ class Tunnel:
 
     def __init__(self, sock, host, limits=None, policy=None):
         lim = limits or {}
-        self.ws = WSConn(sock)
+        # 帧上限跟随 ui.max_body_bytes（+1MB 余量给分片与帧头），不低于默认值。
+        frame_cap = _as_int(lim.get("max_body_bytes"), MAX_FRAME_BYTES,
+                            1024, 512 * 1024 * 1024)
+        self.ws = WSConn(sock, max_frame_bytes=max(MAX_FRAME_BYTES, frame_cap + 1024 * 1024))
         self.host = host
         self.reqs = {}
         self.wss = {}
@@ -828,6 +859,13 @@ class TunnelHandler(socketserver.BaseRequestHandler):
 
     @staticmethod
     def _read_headers(f, limit_bytes=32768):
+        """读请求头。
+
+        头名按 RFC 7230 token 校验、头值剔除控制字符后才收下。原来这里是
+        「原样收下再转发」，而被控端插件里的 http.request() 对非法头是**同步抛错**，
+        会变成未处理的 Promise rejection 把 DSH 进程打死（审计发现）。入口挡掉比
+        出口兜底可靠，也不会把脏头传进被控端。
+        """
         headers = {}
         total = 0
         while True:
@@ -838,7 +876,12 @@ class TunnelHandler(socketserver.BaseRequestHandler):
             if not h or h in (b"\r\n", b"\n"):
                 return headers, 0
             k, _, v = h.decode("latin1").partition(":")
-            headers[k.strip().lower()] = v.strip()
+            name = k.strip().lower()
+            if not name or not _HEADER_NAME_RE.match(name):
+                # 非法头名：只丢掉这一条，不因为一个脏头就拒掉整个请求
+                # （各种非标准客户端头不该让整次导航失败）
+                continue
+            headers[name] = _CTL_RE.sub("", v.strip())
 
     def _body_policy(self, rest, query, headers):
         """返回 (允许的字节数, 错误码)。只对 DSH 的上传接口做类型白名单。"""
@@ -1157,7 +1200,9 @@ class TunnelHandler(socketserver.BaseRequestHandler):
             return send_simple(sock, 503, b"too many websockets")
         accept = base64.b64encode(
             hashlib.sha1(key.encode() + WS_GUID).digest()).decode()
-        proto = headers.get("sec-websocket-protocol")
+        # 回显客户端给的 subprotocol：必须清洗，否则是 CRLF 注入面
+        # （其余响应头都走 head_bytes 的 _CTL_RE 过滤，唯独这里原来是裸拼）。
+        proto = _CTL_RE.sub("", str(headers.get("sec-websocket-protocol") or ""))
         extra = "Sec-WebSocket-Protocol: %s\r\n" % proto if proto else ""
         if self._pending_ticket_cookie:
             extra += "Set-Cookie: %s\r\n" % self._pending_ticket_cookie

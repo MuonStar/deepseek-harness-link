@@ -315,8 +315,65 @@ dsh-link/
 > 「被控端页面借浏览器自带 Cookie 调中继 API」——`/ui` 和 API 仍在同一个子域里，
 > 对 iframe 来说依旧同源。想彻底断掉，只有把 `/ui` 也拆到第三个 origin。
 >
-> 如果只是自用、又不想改 Caddy，子路径 + `"session_cookie_path": "/dsh-relay"`
-> 是更省事的那条路（`Path` 收窄后浏览器根本不把会话 Cookie 发给 `/ui`）。
+> **⚠️ `session_cookie_path` 不是同源问题的替代方案。** 它只决定浏览器把会话 Cookie
+> **发给哪些路径**（`Path` 收窄后浏览器确实不再把 Cookie 发给 `/ui/<host>/...`），
+> 挡不住「被控端页面借浏览器自带 Cookie 调中继 API」—— 那条请求打的是
+> `/dsh-relay/api/v1/ui/ticket?host=...`，**正好落在收窄后的前缀里**，Cookie 照发。
+> 实测按 RFC 6265 §5.1.4 的匹配规则：
+>
+> ```
+> 配置 session_cookie_path = "/dsh-relay" 后
+>   blocked  /ui/my-laptop/                          ← 挡住的是这个
+>   blocked  /ui/my-laptop/api/session/uploadFileBinary
+>   SENT     /dsh-relay/api/v1/ui/ticket?host=other  ← ★ 横向接管走的就是这条
+>   SENT     /dsh-relay/api/v1/device/code           ← ★ 给自己签接入码
+> ```
+>
+> 另外「Cookie 泄给被控端」这件事，隧道层的 `_strip_relay_cookies` 早就在转发前
+> 摘掉了，不依赖这项配置。所以收窄 `Path` 的**实际收益只有一条**：减少 Cookie 出现在
+> 中继日志与浏览器发给同站其它服务的请求里的机会。想真正断掉同源越界，只有把 `/ui`
+> 拆到第三个 origin（上面表格最后一行）。
+
+---
+
+## 自用部署：该盯什么、可以不管什么
+
+如果你只是**自己（或家人）用**——一个账号、几台设备——上面那些多租户风险大部分不成立。
+下面这张表是给「就给自己用」这条路径的结论，别按开放注册的标准自我折磨。
+
+| 事项 | 自用要不要做 | 理由 |
+|---|---|---|
+| `/ui` 独立 origin（同源隔离） | 可不做 | 触发条件是「被控端页面里跑脚本，再横向去拿**同账号其它设备**」。单账号单设备时没有可横向的目标；能在 `/ui` 里跑脚本的东西（你自己装的插件）本来就有等价权限 |
+| `session_cookie_path` 收窄 | 可选 | 收益只有「减少 Cookie 出现在日志与同站其它请求里」。**不是**同源隔离，别当成防护 |
+| `registration: "closed"` | 要做 | 不给外人开注册，省掉一大类问题 |
+| `require_account: true` | 要做 | 否则匿名能枚举在线主机 |
+| `bootstrap_unbound` + `bootstrap_token` | 首次建号用 `ops/server/create-account.sh`，别开 bootstrap | 那条路有「谁先注册谁接管无主设备」的窗口 |
+| 把设备**绑到账号** | 装好第一件事就做 | 未绑定设备会被 `unbound_host_retention_days`（默认 7 天）回收 |
+
+### 真正需要你花力气盯的一条
+
+**中继服务器被拿下 = 被控机器被拿下。**
+
+中继是 TLS 的终点，它必须解密才能转发，因此手里握有 `dsh-auth` Cookie 的**明文值**
+（隧道层的 `rewrite_cookie` 只改 `Path`，值原样保留）。持有者拿它当 `Cookie` 头重放就能
+直接进那台机器的 DSH，**不需要连接密码**。
+
+「连接密码从不上传」保护的是 DLS1 密文（token 传递那一段），保护不了这个。这是架构决定的，
+改代码解决不了，只能靠运维：
+
+- 那台服务器别放别的东西；及时打补丁；SSH 只留密钥登录、禁密码；
+- 跑一遍 `bash ops/server/harden-relay.sh`（ufw 收口 + 权限体检 + systemd 加固评分）；
+- 怀疑泄露时：`POST /api/v1/account/sessions/revoke-all` 吊销会话，重启 DSH 让 `dsh-auth` 轮换；
+- `policy.session_ttl_days` / `session_idle_hours` 调小，缩短令牌在库里能被读到的价值窗口。
+
+### 还有一个只有自用才会踩的坑
+
+`policy.unbound_host_retention_days`（默认 **7 天**）会删掉「长期没上线且 `account_id=0`」
+的设备记录。你出差一周回来，如果那台机器建了记录但**没绑账号**，记录就没了。
+
+好在是自愈的：记录没了 → 插件 `probeCredential` 拿到 401 → 清掉本地 `state.json` 的 secret
+→ 按原主机名重新注册。但**绑定关系丢了**，要重新生成一次接入码填进 `bindCode`。
+所以：装好之后第一件事就是把设备绑到账号上，别停在未绑定状态。
 
 ---
 
@@ -523,6 +580,9 @@ config:
   "default_max_hosts": 3,         // 每账号主机上限
   "require_account": true,        // true：浏览/请求设备都必须登录
   "bootstrap_unbound": false,     // 首次引导：账号表为空时允许注册并接管无主设备
+  // 首次引导还必须带一次性令牌（否则 403）。留空 = 禁止走 bootstrap 路径。
+  // 生成：python3 -c 'import secrets;print(secrets.token_urlsafe(32))'
+  "bootstrap_token": "",
   "bind_code_ttl_minutes": 15,    // 设备接入码有效期（分钟）
 
   // ---- 反代与限流 ----
@@ -617,14 +677,16 @@ config:
 | `session_idle_hours` | 24 | 0–720（0=关闭闲置过期） | 闲置容忍更久 | 太小会误杀正常使用者；0 = 只按绝对过期 |
 | `session_bind_user_agent` | false | bool | 开启后 UA 一变即失效，防盗用更狠 | 保持 false：浏览器更新/多端切换会频繁误伤 |
 | `session_cookie_name` | `dsh-link-session` | `^[A-Za-z][A-Za-z0-9_-]{0,40}$`，且不能与 `ui_ticket_cookie_name` 相同 | — | 同一域名下跑多套 relay 时改成不同名字，否则互相覆盖对方的会话 Cookie |
-| `session_cookie_path` | `/` | 必须以 `/` 开头，不含空白/分号/逗号/引号/控制字符 | — | 保持 `/` 时 Cookie 会发给同站所有路径（含 `/ui` 与同站其它服务）；填挂载前缀（如 `/dsh-relay`）后只发给 relay，暴露面最小 |
+| `session_cookie_path` | `/` | 必须以 `/` 开头，不含空白/分号/逗号/引号/控制字符 | — | 保持 `/` 时 Cookie 会发给同站所有路径（含 `/ui` 与同站其它服务）；填挂载前缀（如 `/dsh-relay`）后只发给 relay 前缀下的路径。**注意：这挡不住同源脚本调 relay API**（`/dsh-relay/api/v1/*` 正好落在该前缀里），详见「部署形态」一节的实测对照 |
 
 > 会话 Cookie 由 relay 在登录/注册成功时下发：`HttpOnly; SameSite=Lax; Path=<session_cookie_path>`，
 > `Secure` 按可信反代给的 `X-Forwarded-Proto` 决定（直连本机调试时不带）。
 > `Path` 默认是 `/`，因为反代把挂载前缀（如 `/dsh-relay`）剥掉了，relay 看不到它，
-> 只能由部署者写进 `policy`。**建议线上填成挂载前缀**：这样浏览器根本不会把 Cookie
-> 发给 `/ui/<host>/` 和同站其它服务。保持 `/` 时它会随 `/ui` 请求发到中继，
-> 隧道层在转发给被控端之前会把它连同门禁票据一起摘掉（被控端拿不到令牌本身）。
+> 只能由部署者写进 `policy`。填成挂载前缀能让浏览器不再把 Cookie 发给 `/ui/<host>/`
+> 和同站其它服务（注意：这**不能**替代同源隔离，理由见上一节）。
+> 保持 `/` 时它会随 `/ui` 请求发到中继，隧道层在转发给被控端之前会把它连同门禁票据
+> 一起摘掉（被控端拿不到令牌本身）—— 也就是说「不泄给被控端」这件事本来就有兜底，
+> 不依赖这项配置。
 
 #### 登录防爆破
 
@@ -682,7 +744,21 @@ config:
 |---|---|
 | `ui_ticket_secret` | 签 `/ui` 票据的 HMAC 密钥。缺失时程序会生成 `secrets.token_urlsafe(48)` 并尝试写回 config.json（原子替换 + 0600）；**但 relay 以 `dsh-relay` 用户运行、config.json 是 `root:dsh-relay 640`，它写不回去**，于是密钥只在本次进程有效、重启就换，已签发票据全部失效。所以请由 root 预置一次（安装脚本与 `harden-relay.sh` 都会提示）。不要在多台 relay 间复制；泄露等于任何人可自签任意主机的票据 |
 | `allow_origins` | CORS 白名单。空数组 = 只允许 `relay_host` 自身来源（不再等于"放开所有"）。填具体域名可支持独立部署的远控端：命中白名单时响应会带 `Access-Control-Allow-Credentials: true`（远控端所有请求都带 `credentials: 'include'`，缺这一条浏览器会判成 CORS 失败）。**不要写 `["*"]`**——规范禁止通配来源带凭据，那种配置下跨域会话必然失效，只能用于匿名访问 |
-| `registration` | `open`（任何人可注册）/ `invite`（需邀请码）/ `closed`（关闭）。写错值会让服务拒绝启动，不再静默落到 open |
+| `registration` | `invite`（需邀请码，**安装脚本的默认值**）/ `open`（任何人可注册）/ `closed`（关闭）。写错值会让服务拒绝启动，不再静默落到 open。**代码内置默认是 `closed`**：配置文件漏写这一项时按最严处理，不会变成开放注册 |
+| `require_account` | 是否必须有账号才能浏览/请求设备。**代码内置默认是 `true`**；写成 `false` 会让匿名请求也能拿到 `/api/v1/hosts` 的全部在线主机并撮合未绑定设备，仅在完全可信的内网里才应考虑 |
+| `bootstrap_token` | 首次建号的一次性令牌。`bootstrap_unbound=true` **且** 账号表为空时还必须带上它，否则 403。留空 = 禁止走 bootstrap 路径。生成：`python3 -c 'import secrets;print(secrets.token_urlsafe(32))'` |
+| `policy.max_unbound_hosts` | 未绑定账号的设备总数上限，默认 200。设备注册端点**不需要会话**（设备此时还没有账号），所以这是匿名灌库的唯一闸门；端口池只有 900 个位置（18100–18999），灌满后所有新设备都注册不了。0 = 不限制 |
+| `policy.unbound_host_retention_days` | 未绑定设备保留天数，默认 7。超过这么久没上线就清掉，防止匿名灌库永久占用端口池。**只清 `account_id=0` 的**，已绑定设备永不自动删。0 = 不清理 |
+
+**首次建号不要用开放注册。** 在服务器上直接建（不经网络，不受 bootstrap 窗口影响）：
+
+```bash
+scp ops/server/create-account.sh root@<server-ip>:/root/
+ssh root@<server-ip> 'bash /root/create-account.sh owner 3'
+```
+
+脚本会校验口令强度、建账号、并把已有的无主设备接管给它。建完确认
+`registration` 是 `closed`、`bootstrap_unbound` 是 `false`。
 
 预置票据密钥：
 

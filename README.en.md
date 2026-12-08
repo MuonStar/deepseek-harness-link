@@ -427,7 +427,8 @@ startup** and print the offending key rather than booting half-configured.
 `require_mixed_chars` true, `require_mixed_kinds` 3, `session_ttl_days` 7, `session_idle_hours` 24,
 `session_cookie_name` "dsh-link-session" (must differ from `ui_ticket_cookie_name`),
 `session_cookie_path` "/" (set it to the mount prefix, e.g. "/dsh-relay", to keep the cookie away
-from `/ui` and other services on the same site),
+from `/ui` and other services on the same site — note this does **not** isolate same-origin scripts,
+see the deployment-shape section),
 `login_max_attempts` 5, `login_lock_seconds` 900, `ui_require_session` true,
 `ui_ticket_ttl_seconds` 300, `request_per_host_per_minute` 12, `request_per_ip_per_minute` 30,
 `poll_per_ip_per_minute` 600, `cooldown_threshold` 5, `cooldown_steps_seconds` [60,300,900,3600],
@@ -437,10 +438,26 @@ The session cookie is issued on successful login/registration as
 `HttpOnly; SameSite=Lax; Path=<session_cookie_path>`, with `Secure` decided by the
 `X-Forwarded-Proto` a trusted proxy sends (omitted for direct loopback debugging). `Path` defaults to
 `/` because the reverse proxy strips the mount prefix (`/dsh-relay`), so the relay never sees it —
-only the deployer can narrow it. **Set it to the mount prefix in production**: the browser then
-never sends the cookie to `/ui/<host>/` or to any other service on the same site. Left at `/`, the
-cookie rides along with `/ui` requests, and the tunnel layer strips it — together with the gate
-ticket — before forwarding to the controlled machine.
+only the deployer can narrow it. Narrowing it keeps the browser from sending the cookie to
+`/ui/<host>/` and to other services on the same site.
+
+**Do not mistake this for same-origin isolation.** `Path` only decides *which paths the browser
+attaches the cookie to*. A script inside the `/ui` iframe calling
+`/dsh-relay/api/v1/ui/ticket?host=other` targets a path that *matches* the narrowed prefix, so the
+cookie is still sent. Measured against RFC 6265 §5.1.4:
+
+```
+session_cookie_path = "/dsh-relay"
+  blocked  /ui/my-laptop/                          <- this is what it blocks
+  blocked  /ui/my-laptop/api/session/uploadFileBinary
+  SENT     /dsh-relay/api/v1/ui/ticket?host=other  <- lateral takeover uses exactly this
+  SENT     /dsh-relay/api/v1/device/code           <- mint a bind code for an attacker device
+```
+
+What the narrowing *does* buy you: fewer places the cookie can surface (relay logs, other services
+on the same site). It does not buy you isolation. Left at `/`, the cookie rides along with `/ui`
+requests and the tunnel layer strips it — together with the gate ticket — before forwarding to the
+controlled machine, so "don't hand it to the controlled side" is already covered in code.
 
 **CORS and cross-origin deploys.** The remote page now sends `credentials: 'include'` on every
 request (after a refresh it may only have the cookie, no bearer token). A browser accepts that
@@ -481,6 +498,24 @@ Two settings worth knowing:
   `tunnel error: upgrade rejected status=403` **with no rejection entry in the relay log**, because
   the block happens in the tunnel layer's origin check.
 
+- **`bootstrap_token` gates the first account.** `bootstrap_unbound: true` only takes effect when
+  the account table is empty **and** the request carries a matching `bootstrapToken`. Without it,
+  anyone who registers first would adopt every unbound device (`assign_unbound_hosts` picks them up
+  in creation order) — measured: an attacker registering first got `adopted=1`. Prefer creating the
+  first account server-side with `ops/server/create-account.sh` and leaving `bootstrap_unbound` off.
+- **Device registration is unauthenticated by design** (the device has no account yet), so
+  `registration: "closed"` does not cover it. Two limits keep it from being an exhaustion vector:
+  `policy.max_unbound_hosts` (default 200) caps how many unbound rows can exist at once, and
+  `policy.unbound_host_retention_days` (default 7) reaps the ones that never come online. The port
+  pool is only 900 slots (18100–18999) and nothing else reclaims them. Bound devices are never
+  auto-deleted.
+
+- **`registration` / `require_account` defaults are fail-closed.** If the config file omits them,
+  the relay uses `registration: "closed"` and `require_account: true`. With `require_account: false`
+  an anonymous `GET /api/v1/hosts` returns *every* online host and unbound devices can be matched
+  anonymously, so only relax it on a fully trusted network. `open` registration must now be
+  written explicitly.
+
 After any change: `systemctl restart dsh-relay`. If the config is invalid the service will not come
 up — read the offending key with `journalctl -u dsh-relay -n 30`.
 
@@ -495,6 +530,45 @@ python3 -c "import sys;sys.path.insert(0,'/opt/dsh-relay');from relay.accounts i
 
 ---
 
+## Single-user deployment: what to care about, what to skip
+
+If this is just for **you** (one account, a handful of devices), most of the multi-tenant
+risk above does not apply. The table below is the conclusion for that path.
+
+| Item | Needed? | Why |
+|---|---|---|
+| `/ui` on its own origin (same-origin isolation) | Skip | The trigger is "a script in the controlled page laterally reaches **other devices on the same account**". With one account and one device there is nothing to reach; anything that can run script inside `/ui` (a plugin you installed) already has equivalent authority |
+| Narrowing `session_cookie_path` | Optional | Only buys "fewer places the cookie can surface". It is **not** same-origin isolation |
+| `registration: "closed"` | Yes | Keeps strangers from registering |
+| `require_account: true` | Yes | Otherwise anonymous callers can enumerate online hosts |
+| `bootstrap_unbound` + `bootstrap_token` | Create the first account with `ops/server/create-account.sh`; leave bootstrap off | That path has a "first to register adopts every unbound device" window |
+| **Bind the device to the account** | Do it right after install | Unbound devices are reaped by `unbound_host_retention_days` (7 days by default) |
+
+### The one thing that actually needs your attention
+
+**If the relay server is compromised, the controlled machine is compromised.**
+
+The relay terminates TLS, so it must decrypt in order to forward, which means it handles the
+`dsh-auth` cookie in **plaintext** (`rewrite_cookie` only rewrites `Path`; the value passes through).
+Anyone holding that string can replay it as a `Cookie` header and get into that machine's DSH
+**without the connection password**. "The connection password never leaves your machine" protects
+the DLS1 envelope (the token hand-off); it does not protect this. That is architectural — no code
+change fixes it, only operations:
+
+- keep that server for this purpose only; patch promptly; SSH keys only, no passwords;
+- run `bash ops/server/harden-relay.sh` (ufw tightening, permission audit, systemd hardening score);
+- if you suspect a leak: `POST /api/v1/account/sessions/revoke-all`, and restart DSH so `dsh-auth` rotates;
+- lower `policy.session_ttl_days` / `session_idle_hours` to shrink the window a stored token is worth.
+
+### A pitfall only single-user setups hit
+
+`policy.unbound_host_retention_days` (default **7 days**) deletes devices that stay offline and still
+have `account_id=0`. Come back from a week away and a machine that registered but was never bound
+has lost its record. It self-heals (the plugin's `probeCredential` gets a 401, clears the local
+`state.json` secret, and re-registers under the same host name) — but the **binding is gone**, so you
+need a fresh bind code. Bind the device right after install; do not leave it unbound.
+
+---
 ## Layout
 
 ```
